@@ -1,0 +1,34 @@
+# Phase 1 Triage Policies & Environmental Allowlist
+# Evaluated deterministically before behavioral cache / LLM generation
+
+opencti:
+  # Score >= malicious_score forces TRUE_POSITIVE (high confidence)
+  malicious_score_threshold: 50
+  malicious_verdicts:
+    - malicious
+    - suspicious_high
+
+allowlist_rules:
+  - name: soc_lab_authorized_ssh_testing
+    description: "Authorized SOC lab testing from kali-soclab to SOC-owned hosts by asset contact"
+    enabled: true
+    rule_ids: ["40112", "5710", "5712", "5715", "5716", "5720"]
+    src_cidrs:
+      - "192.168.51.0/24"
+    src_glpi_names:
+      - "kali-soclab"
+    require_same_glpi_owner: true
+    allowed_owners:
+      - "SOC"
+    match_dst_user_to_glpi_contact: true
+    max_opencti_score: 0
+
+  - name: internal_wazuh_and_monitoring_checks
+    description: "Routine Wazuh manager and infrastructure health checks"
+    enabled: true
+    src_glpi_names:
+      - "hids-soclab"
+    require_same_glpi_owner: true
+    allowed_owners:
+      - "SOC"
+    max_opencti_score: 0

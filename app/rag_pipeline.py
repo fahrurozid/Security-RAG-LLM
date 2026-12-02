@@ -1,36 +1,96 @@
 import argparse
 import json
+import logging
+import re
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from app.config import (
-    ROOT,
-    DEFAULT_BASE_URL,
-    DEFAULT_MODEL,
-    AVAILABLE_MODELS,
+from app.cache import (
+    behavioral_fingerprint,
+    get_cached_report,
+    hydrate_report,
+    save_cached_report,
+    templatize_report,
 )
-
+from app.config import ROOT, DEFAULT_BASE_URL, LLM_MODEL, AVAILABLE_MODELS
 from app.graph_retriever import retrieve_d3fend_mappings
-
 from app.retriever import (
     build_retrieval_query,
-    search_framework,
+    get_triage_playbook,
+    search_attack_knowledge,
 )
-
-from app.report_generator import (
-    assess_relevance,
-    build_prompt,
-    generate_report,
-)
-
+from app.report_generator import generate_report
 from app.timing import measure
+from app.feedback import search_triage_precedents
+from app.triage import TriageDecision, evaluate_alert_triage
+
+logger = logging.getLogger("cyber-rag-pipeline")
+
+
+_ISO_TS_RX = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})"
+)
+
+
+def _to_readable_timestamp(ts_str: str, tz_name: str = "Asia/Jakarta") -> str:
+    cleaned = ts_str.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    cleaned = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", cleaned)
+    dt = datetime.fromisoformat(cleaned)
+    local_dt = dt.astimezone(ZoneInfo(tz_name))
+    return local_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def _format_report_timestamps(report: str, tz_name: str = "Asia/Jakarta") -> str:
+    # Normalize non-breaking hyphens (\u2011) if the LLM emits them in ISO dates
+    normalized = report.replace("\u2011", "-")
+
+    def _replace_line(match: re.Match) -> str:
+        prefix, val = match.group(1), match.group(2).strip()
+        m_iso = _ISO_TS_RX.search(val)
+        if not m_iso:
+            return match.group(0)
+        try:
+            readable = _to_readable_timestamp(m_iso.group(0), tz_name=tz_name)
+            return f"{prefix}{readable}"
+        except ValueError:
+            return match.group(0)
+
+    return re.sub(
+        r"(-\s*Tanggal\s*&\s*Waktu:\s*)([^\n]+)",
+        _replace_line,
+        normalized,
+        flags=re.IGNORECASE,
+    )
+
+
+def _sync_triage_with_report(decision: TriageDecision, report: str) -> dict:
+    data = decision.to_dict()
+    limit_verdicts = {
+        "escalated to incident": "Escalated to Incident",
+        "true positive without impact": "True Positive without Impact",
+        "false positive": "False Positive",
+        "benign activity": "Benign Activity",
+    }
+    m_v = re.search(
+        r"Verdict:\s*\*{0,2}(Escalated to Incident|True Positive without Impact|False Positive|Benign Activity)\*{0,2}",
+        report,
+        re.IGNORECASE,
+    )
+    if m_v:
+        data["verdict"] = limit_verdicts[m_v.group(1).strip().lower()]
+        data["source"] = "llm_verdict_rationale"
+    return data
 
 
 def retrieve_evidence(
     alert_input: Path | dict,
     top_k: int = 3,
+    triage_decision: TriageDecision | None = None,
 ) -> dict:
-    """Retrieve ATT&CK candidates and mapped D3FEND knowledge."""
+    """Retrieve ATT&CK techniques, analytics, mapped D3FEND, and triage playbook."""
 
     with measure("Alert loading"):
         if isinstance(alert_input, Path):
@@ -44,19 +104,21 @@ def retrieve_evidence(
         query = build_retrieval_query(alert)
 
     with measure("PostgreSQL ATT&CK retrieval"):
-        attack = search_framework(
+        attack = search_attack_knowledge(
             query,
-            framework="attack",
-            top_k=top_k,
+            technique_k=top_k,
+            analytic_k=0,
         )
-        attack_results = attack.get("results", [])[:top_k]
 
-    attack_ids = [
-        item["external_id"] for item in attack_results if item.get("external_id")
+        technique_results = attack["techniques"]
+        analytic_results = attack["analytics"]
+
+    technique_ids = [
+        item["external_id"] for item in technique_results if item.get("external_id")
     ]
 
     with measure("Neo4j D3FEND retrieval"):
-        mapped = retrieve_d3fend_mappings(attack_ids)
+        mapped = retrieve_d3fend_mappings(technique_ids)
 
     d3fend_results = [
         {
@@ -74,17 +136,20 @@ def retrieve_evidence(
         for item in mapped
     ]
 
-    combined_results = attack_results + d3fend_results
+    combined_results = technique_results + analytic_results + d3fend_results
 
     retrieval = {
         "mode": "hybrid",
         "selection_policy": {
-            "attack_method": "hybrid vector + lexical + exact-ID retrieval",
-            "d3fend_method": "Neo4j MAPPED_TO using all retrieved ATT&CK IDs",
+            "attack_technique_method": "Hybrid vector + lexical + exact-ID retrieval",
+            "attack_analytic_method": "Hybrid vector + lexical + exact-ID retrieval",
+            "d3fend_method": "Neo4j MAPPED_TO using retrieved ATT&CK technique IDs only",
+            "triage_method": "Deterministic OpenCTI/Allowlist gate + category triage playbook",
             "framework_limits": {
-                "attack": top_k,
-		#"d3fend": top_k,
+                "attack_techniques": top_k,
+                "attack_analytics": 2,
                 "d3fend": "all mapped candidates",
+                "triage_playbook": 1,
             },
             "retrieved_count": len(combined_results),
         },
@@ -102,74 +167,99 @@ def analyze_alert(
     alert: dict,
     top_k: int = 3,
     base_url: str = DEFAULT_BASE_URL,
-    model: str = DEFAULT_MODEL,
-    keep_loaded: bool = False,
+    model: str = LLM_MODEL,
+    use_cache: bool = True,
 ) -> dict:
-    """Run the complete RAG and LLM analysis for an alert."""
+    """Analyze an alert with deterministic triage, 1-hour behavioral cache, and hybrid RAG."""
 
     if not isinstance(alert, dict):
         raise TypeError("alert must be a dictionary")
 
-    # Step 1: Retrieve evidence.
+    decision = evaluate_alert_triage(alert)
+    triage_key = f"{decision.verdict}:{decision.policy_name or 'ai_triage'}"
+    risk_part = (
+        f" | Risk={decision.risk_level} ({decision.risk_score})"
+        if decision.risk_score is not None or decision.risk_level
+        else ""
+    )
+    print(f"[TRIAGE] Verdict={decision.verdict}{risk_part}")
+
+    fingerprint = (
+        behavioral_fingerprint(alert, model, triage_key=triage_key)
+        if use_cache
+        else None
+    )
+
+    if fingerprint is not None:
+        cached_template = get_cached_report(fingerprint)
+        if cached_template is not None:
+            print(f"[CACHE] Hit ({fingerprint[:10]}) - hydrating report without LLM call.")
+            report = _format_report_timestamps(hydrate_report(cached_template, alert))
+            synced_triage = _sync_triage_with_report(decision, report)
+            return {
+                "report": report,
+                "triage": synced_triage,
+                "evidence": {
+                    "alert": alert,
+                    "retrieval": {"mode": "cache", "results": []},
+                },
+                "metadata": {
+                    "model": model,
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "cache": "hit",
+                    "fingerprint": fingerprint,
+                    "triage": synced_triage,
+                },
+            }
+
+    print(
+        f"[CACHE] {'Miss (' + fingerprint[:10] + ')' if fingerprint else 'Bypassed'} - running RAG + LLM."
+    )
+
     evidence = retrieve_evidence(
         alert,
         top_k=top_k,
+        triage_decision=decision,
     )
 
     candidates = evidence["retrieval"]["results"]
 
-    # Step 2: Assess relevance.
-    with measure("LLM relevance assessment"):
-        assessment = assess_relevance(
+    with measure("LLM relevance assessment + report generation"):
+        report, response = generate_report(
             base_url=base_url,
             model=model,
             alert=evidence["alert"],
             candidates=candidates,
+            return_behavior=False,
+            unload_after=False,
         )
+        report = _format_report_timestamps(report)
 
-    evidence["retrieval"]["selected_results"] = assessment["selected_results"]
+    if fingerprint is not None:
+        templated = templatize_report(report, alert)
+        save_cached_report(fingerprint=fingerprint, model=model, report_template=templated)
+        print(f"[CACHE] Saved report template ({fingerprint[:10]}) for 1 hour.")
 
-    evidence["retrieval"]["selection_policy"][
-        "relevance_method"
-    ] = "LLM relevance assessment"
+    evidence["retrieval"]["relevance_method"] = (
+        "Single LLM call: triage verdict, relevance assessment, and report generation"
+    )
 
-    evidence["relevance_assessment"] = {
-        "attack_assessment": assessment["attack_assessment"],
-        "d3fend_assessment": assessment["d3fend_assessment"],
-        "selected_attack_ids": assessment["selected_attack_ids"],
-        "selected_d3fend_ids": assessment["selected_d3fend_ids"],
-        "summary": assessment["summary"],
-    }
-
-    # Step 3: Build report prompt.
-    with measure("Prompt construction"):
-        messages = build_prompt(evidence)
-
-    # Step 4: Generate report.
-    with measure("LLM report generation"):
-        report, response = generate_report(
-            base_url,
-            model,
-            messages,
-            unload_after=not keep_loaded,
-        )
-
-    # Step 5: Return the analysis.
+    synced_triage = _sync_triage_with_report(decision, report)
     metadata = {
         "model": model,
         "base_url": base_url,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "ollama_done_reason": response.get("done_reason"),
-        "relevance_assessment": assessment["ollama_metadata"],
+        "llm": response,
         "retrieval_mode": evidence["retrieval"].get("mode"),
         "retrieved_count": len(candidates),
-        "selected_count": len(assessment["selected_results"]),
-        "selected_attack_ids": assessment["selected_attack_ids"],
-        "selected_d3fend_ids": assessment["selected_d3fend_ids"],
+        "cache": "miss" if fingerprint else "bypassed",
+        "fingerprint": fingerprint,
+        "triage": synced_triage,
     }
-
     return {
         "report": report,
+        "triage": synced_triage,
         "evidence": evidence,
         "metadata": metadata,
     }
@@ -177,14 +267,14 @@ def analyze_alert(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Run the hybrid Vector + Lexical RAG pipeline."
+        description="Run hybrid Vector + Lexical RAG with deterministic triage and 1-hour behavioral cache."
     )
 
     parser.add_argument(
         "--model",
         choices=AVAILABLE_MODELS,
-        default=DEFAULT_MODEL,
-        help="Ollama model to use.",
+        default=LLM_MODEL,
+        help="Ollama model for relevance assessment and report generation.",
     )
 
     parser.add_argument(
@@ -196,7 +286,7 @@ def main():
     parser.add_argument(
         "--alert",
         type=Path,
-        default=(ROOT / "data" / "alerts" / "auth_fail_success.json"),
+        default=ROOT / "data" / "alerts" / "auth_fail_success.json",
         help="Path to the input alert JSON file.",
     )
 
@@ -208,9 +298,9 @@ def main():
     )
 
     parser.add_argument(
-        "--keep-loaded",
+        "--no-cache",
         action="store_true",
-        help="Keep the selected model loaded for up to five minutes.",
+        help="Bypass the 1-hour cache.",
     )
 
     args = parser.parse_args()
@@ -226,131 +316,40 @@ def main():
     if args.k < 1:
         parser.error("-k must be at least 1")
 
-    # Step 1: Retrieve candidates.
-    print(f"Retrieving knowledge for: {alert_path}")
+    print(f"Processing alert: {alert_path}")
 
-    evidence = retrieve_evidence(
-        alert_path,
-        top_k=args.k,
-    )
+    alert = json.loads(alert_path.read_text(encoding="utf-8"))
 
-    candidates = evidence["retrieval"]["results"]
-
-    print(f"\nRetrieved {len(candidates)} candidates.")
-
-    for item in candidates:
-        print(
-            f"  [{item.get('framework')}] "
-            f"{item.get('external_id')} - "
-            f"{item.get('name')}"
-        )
-
-    # Step 2: Assess candidate relevance.
-    print("\nAssessing ATT&CK and D3FEND relevance...")
-
-    with measure("LLM relevance assessment"):
-        assessment = assess_relevance(
+    with measure("Total pipeline execution"):
+        result = analyze_alert(
+            alert=alert,
+            top_k=args.k,
             base_url=args.base_url,
             model=args.model,
-            alert=evidence["alert"],
-            candidates=candidates,
+            use_cache=not args.no_cache,
         )
 
-    # Keep all original candidates for audit.
-    evidence["retrieval"]["selected_results"] = assessment["selected_results"]
+    report = result["report"]
+    evidence = result["evidence"]
+    metadata = result["metadata"]
 
-    evidence["retrieval"]["selection_policy"][
-        "relevance_method"
-    ] = "LLM relevance assessment"
-
-    evidence["relevance_assessment"] = {
-        "attack_assessment": assessment["attack_assessment"],
-        "d3fend_assessment": assessment["d3fend_assessment"],
-        "selected_attack_ids": assessment["selected_attack_ids"],
-        "selected_d3fend_ids": assessment["selected_d3fend_ids"],
-        "summary": assessment["summary"],
-    }
-
-    selected = assessment["selected_results"]
-
-    print("\nRelevance assessment completed.")
-    print(f"Selected ATT&CK: " f"{len(assessment['selected_attack_ids'])}")
-    print(f"Selected D3FEND: " f"{len(assessment['selected_d3fend_ids'])}")
-    print(f"Selected total: {len(selected)}")
-
-    for item in selected:
-        print(
-            f"  [{item.get('framework')}] "
-            f"{item.get('external_id')} - "
-            f"{item.get('name')}"
-        )
-
-    # Step 3: Build report-generation messages.
-    print(f"\nGenerating report with: {args.model}")
-
-    with measure("Prompt construction"):
-        messages = build_prompt(evidence)
-
-    # Step 4: Generate incident report.
-    with measure("LLM report generation"):
-        report, response = generate_report(
-            args.base_url,
-            args.model,
-            messages,
-            unload_after=not args.keep_loaded,
-        )
-
-    # Step 5: Save outputs.
     output_dir = ROOT / "data" / "reports"
-    output_dir.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-
     stem = f"hybrid_rag_{timestamp}"
 
-    with measure("Saving outputs"):
-        report_path = output_dir / f"{stem}.md"
-        evidence_path = output_dir / f"{stem}_evidence.json"
-        metadata_path = output_dir / f"{stem}_metadata.json"
+    report_path = output_dir / f"{stem}.md"
+    evidence_path = output_dir / f"{stem}_evidence.json"
+    metadata_path = output_dir / f"{stem}_metadata.json"
 
-    report_path.write_text(
-        report.rstrip() + "\n",
-        encoding="utf-8",
-    )
-
+    report_path.write_text(report.rstrip() + "\n", encoding="utf-8")
     evidence_path.write_text(
-        json.dumps(
-            evidence,
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
+        json.dumps(evidence, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-
     metadata_path.write_text(
-        json.dumps(
-            {
-                "model": args.model,
-                "base_url": args.base_url,
-                "generated_at": datetime.now(timezone.utc).isoformat(),
-                "ollama_done_reason": response.get("done_reason"),
-                "relevance_assessment": assessment["ollama_metadata"],
-                "retrieval_mode": evidence["retrieval"].get("mode"),
-                "retrieved_count": len(candidates),
-                "selected_count": len(selected),
-                "selected_attack_ids": assessment["selected_attack_ids"],
-                "selected_d3fend_ids": assessment["selected_d3fend_ids"],
-                "alert_path": str(alert_path),
-                "unload_after_request": not args.keep_loaded,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
+        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
@@ -358,6 +357,14 @@ def main():
     print(report)
     print("=" * 72)
 
+    t_meta = metadata.get("triage", {})
+    risk_info = (
+        f" | Risk: {t_meta.get('risk_level')} ({t_meta.get('risk_score')})"
+        if t_meta.get("risk_score") is not None or t_meta.get("risk_level")
+        else ""
+    )
+    print(f"Triage:   {t_meta.get('verdict')}{risk_info}")
+    print(f"Cache:    {metadata.get('cache')}")
     print(f"Report:   {report_path.relative_to(ROOT)}")
     print(f"Evidence: {evidence_path.relative_to(ROOT)}")
     print(f"Metadata: {metadata_path.relative_to(ROOT)}")

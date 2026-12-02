@@ -35,7 +35,10 @@ def retrieve_d3fend_mappings(
         coalesce(d.description, d.content_text, '') AS description,
         d.data_type AS data_type,
         attack_ids,
-        mappings
+        mappings,
+        size(attack_ids) AS mapping_count
+    ORDER BY mapping_count DESC, external_id ASC
+    LIMIT 5
     """
 
     with GraphDatabase.driver(

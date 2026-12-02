@@ -1,0 +1,80 @@
+playbooks:
+  - external_id: "TP-PB-01"
+    category: "auth_brute_force"
+    name: "Triage Playbook: Authentication & Brute Force"
+    keywords: "sshd pam authentication failed accepted password invalid user brute force credential stuffing 40112 5710 5712 5716 5720 4625 4624"
+    description: |
+      KRITERIA KLASIFIKASI (Authentication & Brute Force):
+      - TRUE_POSITIVE: IP sumber eksternal/publik tidak dikenal dengan banyak percobaan gagal diikuti login berhasil (outcome=1), login menggunakan akun sensitif (root, Administrator) dari host tidak terdaftar di GLPI, atau skor OpenCTI >= 50.
+      - BENIGN: Sumber berasal dari aset GLPI milik tim SOC/Infra yang terotorisasi, akun dstuser cocok dengan Kontak GLPI aset tujuan, atau terjadi pada jam kerja dengan pengulangan rendah (<= 2) dari subnet manajemen internal.
+      - NEEDS_TRIAGE: Login berhasil dari IP internal privat yang tidak terdaftar di GLPI atau milik divisi lain, atau aktivitas terjadi di luar jam operasional tanpa riwayat insiden sebelumnya.
+
+  - external_id: "TP-PB-02"
+    category: "privilege_escalation"
+    name: "Triage Playbook: Privilege Escalation & Sudo/UAC"
+    keywords: "sudo su privilege escalation root administrator 4672 4688 chmod setuid"
+    description: |
+      KRITERIA KLASIFIKASI (Privilege Escalation & Sudo):
+      - TRUE_POSITIVE: Eksekusi sudo/su oleh user non-admin atau service account (www-data, nginx, postgres), perintah shell escape (bash -i, python -c, chmod +s, visudo tanpa tiket), atau modifikasi /etc/sudoers dari sesi eksternal.
+      - BENIGN: Perintah pemeliharaan rutin (apt, systemctl restart wazuh-agent, journalctl) dijalankan oleh akun Kontak/Pemilik aset di GLPI.
+      - NEEDS_TRIAGE: Eskalasi hak akses oleh akun administrator valid di GLPI namun menjalankan perintah tidak biasa atau di luar jam pemeliharaan.
+
+  - external_id: "TP-PB-03"
+    category: "process_execution_and_lolbins"
+    name: "Triage Playbook: Process Execution & LOLBins"
+    keywords: "sysmon event 1 4688 auditd execve powershell cmd bash curl wget base64 encoded command"
+    description: |
+      KRITERIA KLASIFIKASI (Process Execution & LOLBins):
+      - TRUE_POSITIVE: Parent process aplikasi web/database (nginx, apache2, w3wp.exe, sqlservr.exe) memicu shell (bash, sh, cmd.exe, powershell.exe), argumen encoded (-enc / base64), reverse shell (/dev/tcp), atau eksekusi biner dari /tmp, /dev/shm, atau C:\Users\Public.
+      - BENIGN: Proses sistem standar yang dipicu oleh systemd, cron resmi, atau agen pemantauan (wazuh-agentd) di direktori biner standar (/usr/bin, Program Files).
+      - NEEDS_TRIAGE: Skrip admin (python3, powershell, bash) dijalankan secara interaktif dari direktori pengguna tanpa indikator C2 atau payload berbahaya yang jelas.
+
+  - external_id: "TP-PB-04"
+    category: "fim_and_malware"
+    name: "Triage Playbook: File Integrity Monitoring (FIM) & Malware Hash"
+    keywords: "syscheck fim 550 554 malware yara virustotal file hash eicar added modified deleted"
+    description: |
+      KRITERIA KLASIFIKASI (FIM & Malware Hash):
+      - TRUE_POSITIVE: Hash file cocok dengan IOC berbahaya di OpenCTI, perubahan pada file kritis (/etc/passwd, /etc/shadow, /root/.ssh/authorized_keys, System32) tanpa aktivitas update paket, atau file executable mencurigakan muncul di direktori publik/webroot.
+      - BENIGN: Perubahan file pada direktori log/cache atau biner sistem yang berkorelasi langsung dengan jadwal update OS (apt/dpkg/yum) atau deployment aplikasi terotorisasi.
+      - NEEDS_TRIAGE: File baru atau modifikasi terdeteksi pada direktori aplikasi/konfigurasi (seperti eicar atau skrip baru) dengan skor OpenCTI 0/unknown dan belum ada konfirmasi perubahan dari pemilik aset GLPI.
+
+  - external_id: "TP-PB-05"
+    category: "network_recon_and_c2"
+    name: "Triage Playbook: Network Recon, Scanning & C2 Traffic"
+    keywords: "suricata ids firewall port scan recon discovery c2 outbound connection sysmon 3"
+    description: |
+      KRITERIA KLASIFIKASI (Network Recon & C2):
+      - TRUE_POSITIVE: Koneksi keluar dari server internal ke IP/domain publik yang ditandai berbahaya di OpenCTI, komunikasi pada port non-standar dari proses sistem, atau pemindaian port internal dari host yang bukan scanner terotorisasi.
+      - BENIGN: Pemindaian kerentanan terjadwal yang berasal dari aset scanner resmi di GLPI (Nessus/OpenVAS/kali-soclab) atau lalu lintas DNS/HTTPS normal ke layanan cloud terverifikasi.
+      - NEEDS_TRIAGE: Lonjakan koneksi ditolak firewall atau pemindaian internal dari IP privat yang tidak terdaftar sebagai scanner di GLPI.
+
+  - external_id: "TP-PB-06"
+    category: "persistence_and_services"
+    name: "Triage Playbook: Persistence, Scheduled Tasks & Services"
+    keywords: "cron crontab systemd service 4698 7045 authorized_keys startup registry run"
+    description: |
+      KRITERIA KLASIFIKASI (Persistence & Services):
+      - TRUE_POSITIVE: Pembuatan cron job, systemd service, atau Scheduled Task baru oleh akun non-admin/web user, atau penambahan SSH public key baru pada akun root/admin dari sesi eksternal.
+      - BENIGN: Registrasi service atau cron yang dihasilkan oleh instalasi paket resmi atau alat manajemen konfigurasi milik tim Infra/SOC.
+      - NEEDS_TRIAGE: Penambahan tugas terjadwal atau service baru oleh akun admin internal tanpa catatan perubahan di GLPI.
+
+  - external_id: "TP-PB-07"
+    category: "account_and_group_mgmt"
+    name: "Triage Playbook: Account & Privileged Group Management"
+    keywords: "useradd usermod groupadd 4720 4728 4732 sudoers domain admins account created"
+    description: |
+      KRITERIA KLASIFIKASI (Account & Group Management):
+      - TRUE_POSITIVE: Pembuatan akun baru atau penambahan user ke grup sudo/wheel/Domain Admins yang dilakukan di luar jam kerja, dari host non-manajemen, atau segera setelah alert brute force/eksploitasi.
+      - BENIGN: Pembuatan akun atau perubahan grup oleh administrator IAM/SOC terverifikasi sesuai prosedur onboarding.
+      - NEEDS_TRIAGE: Perubahan keanggotaan grup admin oleh akun sah namun tanpa korelasi tiket/pemilik aset GLPI yang jelas.
+
+  - external_id: "TP-PB-08"
+    category: "web_application_attack"
+    name: "Triage Playbook: Web & Application Layer Attacks"
+    keywords: "nginx apache waf web attack sqli xss lfi rce path traversal 403 200 500"
+    description: |
+      KRITERIA KLASIFIKASI (Web & Application Attacks):
+      - TRUE_POSITIVE: Payload eksploitasi (SQLi, LFI, RCE, webshell upload) menghasilkan respons HTTP 200/302/500 atau diikuti proses child shell dari proses web server.
+      - BENIGN: Pemindaian otomatis umum dari internet yang seluruhnya diblokir (HTTP 403/404) tanpa eksekusi lanjutan pada host target.
+      - NEEDS_TRIAGE: Permintaan mencurigakan berulang dari satu IP spesifik ke endpoint sensitif (/admin, /api/auth) dengan kode status campuran yang memerlukan pengecekan log aplikasi.

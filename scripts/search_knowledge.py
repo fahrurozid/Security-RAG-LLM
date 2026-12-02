@@ -30,6 +30,10 @@ SEARCH_SQL = text("""
           CAST(:framework AS TEXT) IS NULL
           OR k.framework = CAST(:framework AS TEXT)
       )
+      AND (
+          CAST(:data_type AS TEXT) IS NULL
+          OR k.data_type = CAST(:data_type AS TEXT)
+      )
     ORDER BY e.embedding <=> :query_embedding
     LIMIT :limit
 """).bindparams(bindparam("query_embedding", type_=Vector(DIMENSIONS)))
@@ -50,6 +54,10 @@ EXACT_ID_SQL = text("""
         OR k.framework = CAST(:framework AS TEXT)
     )
       AND k.external_id = ANY(:ids)
+      AND (
+          CAST(:data_type AS TEXT) IS NULL
+          OR k.data_type = CAST(:data_type AS TEXT)
+      )
     ORDER BY k.external_id
     LIMIT :limit
 """)
@@ -96,6 +104,10 @@ LEXICAL_SQL = text("""
         WHERE (
             CAST(:framework AS TEXT) IS NULL
             OR k.framework = CAST(:framework AS TEXT)
+        )
+          AND (
+            CAST(:data_type AS TEXT) IS NULL
+            OR k.data_type = CAST(:data_type AS TEXT)
         )
     )
     SELECT
@@ -187,6 +199,92 @@ def reciprocal_rank_fusion(result_lists, k=RRF_K):
     )
 
 
+def search_knowledge(
+    conn,
+    query,
+    query_embedding,
+    framework=None,
+    data_type=None,
+    top_k=3,
+    mode="hybrid",
+):
+    """Search knowledge prioritizing exact alert IDs before semantic vector fallback."""
+
+    candidate_limit = max(top_k * 5, 50)
+
+    vector_rows = (
+        conn.execute(
+            SEARCH_SQL,
+            {
+                "query_embedding": query_embedding,
+                "model": MODEL,
+                "framework": framework,
+                "data_type": data_type,
+                "limit": candidate_limit,
+            },
+        )
+        .mappings()
+        .all()
+    )
+
+    vector_results = [
+        {**dict(row), "retrieval_source": "vector"} for row in vector_rows
+    ]
+
+    if mode == "vector":
+        return vector_results[:top_k]
+
+    ids = extract_ids(query)
+    exact_results = []
+
+    if ids:
+        exact_rows = (
+            conn.execute(
+                EXACT_ID_SQL,
+                {
+                    "framework": framework,
+                    "ids": ids,
+                    "data_type": data_type,
+                    "limit": candidate_limit,
+                },
+            )
+            .mappings()
+            .all()
+        )
+
+        exact_results = [
+            {**dict(row), "retrieval_source": "exact_id"} for row in exact_rows
+        ]
+
+    if exact_results:
+        prioritized = []
+        seen = set()
+        for row in exact_results:
+            key = (row["framework"], row["external_id"])
+            if key not in seen:
+                seen.add(key)
+                prioritized.append(
+                    {**row, "rrf_score": 1.0, "retrieval_sources": ["exact_id"]}
+                )
+        for row in vector_results:
+            key = (row["framework"], row["external_id"])
+            if key not in seen:
+                seen.add(key)
+                prioritized.append(
+                    {**row, "rrf_score": 0.5, "retrieval_sources": ["vector"]}
+                )
+        return prioritized[:top_k]
+
+    return [
+        {
+            **row,
+            "rrf_score": float(row.get("similarity") or 0.0),
+            "retrieval_sources": ["vector"],
+        }
+        for row in vector_results[:top_k]
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Vector dan hybrid retrieval untuk knowledge cybersecurity."
@@ -197,6 +295,11 @@ def main():
         choices=["attack", "d3fend", "car", "atlas"],
         default=None,
         help="Batasi pencarian ke satu framework",
+    )
+    parser.add_argument(
+        "--data-type",
+        default=None,
+        help="Filter by knowledge data type, e.g. attack-pattern or x-mitre-analytic",
     )
     parser.add_argument(
         "--mode",
@@ -227,71 +330,17 @@ def main():
 
     query_embedding = embed_query(args.query)
     engine = create_engine(database_url)
-    candidate_limit = max(args.k * 5, 50)
 
     with engine.connect() as conn:
-        vector_rows = (
-            conn.execute(
-                SEARCH_SQL,
-                {
-                    "query_embedding": query_embedding,
-                    "model": MODEL,
-                    "framework": args.framework,
-                    "limit": (candidate_limit if args.mode == "hybrid" else args.k),
-                },
-            )
-            .mappings()
-            .all()
+        results = search_knowledge(
+            conn=conn,
+            query=args.query,
+            query_embedding=query_embedding,
+            framework=args.framework,
+            data_type=args.data_type,
+            top_k=args.k,
+            mode=args.mode,
         )
-
-        vector_results = [
-            {**dict(row), "retrieval_source": "vector"} for row in vector_rows
-        ]
-
-        if args.mode == "vector":
-            results = vector_results
-        else:
-            ids = extract_ids(args.query)
-
-            exact_results = []
-            if ids:
-                exact_rows = (
-                    conn.execute(
-                        EXACT_ID_SQL,
-                        {
-                            "framework": args.framework,
-                            "ids": ids,
-                            "limit": candidate_limit,
-                        },
-                    )
-                    .mappings()
-                    .all()
-                )
-
-                exact_results = [
-                    {**dict(row), "retrieval_source": "exact_id"} for row in exact_rows
-                ]
-
-            lexical_rows = (
-                conn.execute(
-                    LEXICAL_SQL,
-                    {
-                        "framework": args.framework,
-                        "query": args.query,
-                        "limit": candidate_limit,
-                    },
-                )
-                .mappings()
-                .all()
-            )
-
-            lexical_results = [
-                {**dict(row), "retrieval_source": "lexical"} for row in lexical_rows
-            ]
-
-            results = reciprocal_rank_fusion(
-                [exact_results, lexical_results, vector_results]
-            )[: args.k]
 
     if args.json:
         print(

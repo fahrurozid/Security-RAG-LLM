@@ -14,13 +14,14 @@ ALERT_URL = os.getenv(
 )
 
 POLL_INTERVAL = int(os.getenv("ALERT_POLL_INTERVAL", "5"))
-REQUEST_TIMEOUT = 30
+# REQUEST_TIMEOUT = 30
+REQUEST_TIMEOUT = float(os.getenv("ALERT_REQUEST_TIMEOUT", "120"))
 
 
 def get_alert_id(alert: dict) -> str | None:
     """Extract log_uuid from the enriched alert description."""
 
-    description = alert.get("alert_description", "")
+    description = str(alert.get("alert_description", ""))
     match = re.search(r"log_uuid:\s*([a-fA-F0-9-]+)", description)
 
     if match:
@@ -40,8 +41,8 @@ def get_timestamp(alert: dict) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def get_newest_alert(alerts: list) -> dict | None:
-    """Return the newest alert from the JSON array."""
+def sort_alerts(alerts: list) -> list:
+    """Sort valid alerts from oldest to newest."""
 
     valid_alerts = []
 
@@ -55,18 +56,22 @@ def get_newest_alert(alerts: list) -> dict | None:
         except (ValueError, TypeError):
             logger.warning("Skipping alert with invalid timestamp")
 
-    if not valid_alerts:
-        return None
+    valid_alerts.sort(key=lambda item: item[0])
 
-    return max(valid_alerts, key=lambda item: item[0])[1]
+    return [alert for _, alert in valid_alerts]
 
 
-async def receive_alerts(handler):
-    """Poll Redis and process only the newest alert."""
+async def receive_alerts(queue: asyncio.Queue):
+    """Poll Redis and enqueue new alerts in FIFO order."""
 
-    last_alert_id = None
-
-    timeout = httpx.Timeout(REQUEST_TIMEOUT)
+    queued_ids = set()
+    # timeout = httpx.Timeout(REQUEST_TIMEOUT)
+    timeout = httpx.Timeout(
+        connect=10.0,
+        read=REQUEST_TIMEOUT,
+        write=30.0,
+        pool=10.0,
+    )
 
     async with httpx.AsyncClient(timeout=timeout) as client:
         while True:
@@ -79,29 +84,31 @@ async def receive_alerts(handler):
                 if not isinstance(alerts, list):
                     raise ValueError("Redis endpoint must return a JSON array")
 
-                newest_alert = get_newest_alert(alerts)
+                sorted_alerts = sort_alerts(alerts)
+                added = 0
 
-                if newest_alert is None:
-                    logger.info("No valid alerts available")
-
-                else:
-                    alert_id = get_alert_id(newest_alert)
+                for alert in sorted_alerts:
+                    alert_id = get_alert_id(alert)
 
                     if not alert_id:
-                        logger.warning("Newest alert has no log_uuid; skipping")
+                        logger.warning("Skipping alert without log_uuid")
+                        continue
 
-                    elif alert_id != last_alert_id:
-                        logger.info("New alert detected: %s", alert_id)
+                    if alert_id in queued_ids:
+                        continue
 
-                        delivered = await handler(newest_alert)
+                    await queue.put(alert)
+                    queued_ids.add(alert_id)
+                    added += 1
 
-                        if delivered:
-                            last_alert_id = alert_id
-                        else:
-                            logger.warning("Alert %s will be retried", alert_id)
+                    logger.info(
+                        "Alert queued: %s | Queue size: %d",
+                        alert_id,
+                        queue.qsize(),
+                    )
 
-                    else:
-                        logger.debug("No new alert")
+                if added == 0:
+                    logger.debug("No new alerts")
 
             except asyncio.CancelledError:
                 raise

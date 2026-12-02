@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir --no-index \
 COPY app/ ./app/
 COPY docker/ ./docker/
 COPY scripts/ ./scripts/
+COPY data/triage_allowlist.json ./data/triage_allowlist.json
 
 EXPOSE 17772
 

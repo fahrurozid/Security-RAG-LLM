@@ -3,7 +3,8 @@ from pathlib import Path
 PROMPT_DIR = Path(__file__).resolve().parent
 
 PROMPT_FILE = PROMPT_DIR / "promptsid.md"
-RELEVANCE_PROMPT_FILE = PROMPT_DIR / "relevance_assessment_id.md"
+#PROMPT_FILE = PROMPT_DIR / "before_prompt.md"
+#RELEVANCE_PROMPT_FILE = PROMPT_DIR / "relevance_assessment_id.md"
 
 
 def _load_prompt(prompt_file: Path) -> str:

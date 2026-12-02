@@ -3,7 +3,6 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 load_dotenv(ROOT / ".env")
@@ -14,17 +13,17 @@ DEFAULT_BASE_URL = os.getenv(
     "http://127.0.0.1:11434",
 )
 
-DEFAULT_MODEL = os.getenv(
-    "OLLAMA_CHAT_MODEL",
-    "Qwen3.6-27B-Q4_K_S:latest",
+# Single LLM for relevance assessment and report generation
+LLM_MODEL = os.getenv(
+    "OLLAMA_MODEL",
+    "gpt-oss:20b",
+    #"qwen2.5:14b",
 )
 
-AVAILABLE_MODELS = [
-    "orcasaq-cyber:latest",
-    "Qwen3.6-27B-Q4_K_S:latest",
-    "qwen2.5:3b",
-]
+# Retained temporarily for compatibility with existing CLI code.
+AVAILABLE_MODELS = [LLM_MODEL]
 
+# Embedding model remains separate from the chat model.
 EMBEDDING_MODEL = os.getenv(
     "EMBEDDING_MODEL",
     "nomic-embed-text:latest",
@@ -39,21 +38,57 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 
 
 STOPWORDS = {
-    "a", "an", "and", "are", "as", "at",
-    "be", "been", "being", "by",
-    "for", "from",
-    "has", "have",
-    "in", "into", "is", "it", "its",
-    "of", "on", "or",
-    "that", "the", "their", "this", "to",
-    "was", "were", "with",
-    "which", "when", "where",
-    "using", "used", "may", "can", "could",
-    "should", "would",
-    "potential", "related", "associated",
-    "technique", "techniques",
-    "attack", "attacks",
-    "system", "security", "data", "based",
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "been",
+    "being",
+    "by",
+    "for",
+    "from",
+    "has",
+    "have",
+    "in",
+    "into",
+    "is",
+    "it",
+    "its",
+    "of",
+    "on",
+    "or",
+    "that",
+    "the",
+    "their",
+    "this",
+    "to",
+    "was",
+    "were",
+    "with",
+    "which",
+    "when",
+    "where",
+    "using",
+    "used",
+    "may",
+    "can",
+    "could",
+    "should",
+    "would",
+    "potential",
+    "related",
+    "associated",
+    "technique",
+    "techniques",
+    "attack",
+    "attacks",
+    "system",
+    "security",
+    "data",
+    "based",
 }
 
 

@@ -22,8 +22,11 @@ def get_alert_id(alert: dict) -> str | None:
     return match.group(1) if match else None
 
 
-def process_alert(alert: dict) -> dict:
-    """Run Cyber RAG and package the incident report."""
+def process_alert(
+    alert: dict,
+    use_exact_cache: bool = True,
+) -> dict:
+    """Run Cyber RAG or reuse a cached incident report."""
 
     if not isinstance(alert, dict):
         raise TypeError("Alert must be a dictionary")
@@ -33,14 +36,20 @@ def process_alert(alert: dict) -> dict:
     logger.info("Processing alert: %s", alert_id or "unknown")
 
     try:
-        analysis = analyze_alert(alert)
+        analysis = analyze_alert(alert, use_cache=use_exact_cache)
+
+        triage_info = analysis.get("triage") or analysis["metadata"].get("triage") or {}
+        verdict = triage_info.get("verdict") or "INCONCLUSIVE"
+        reason = str(triage_info.get("reason") or "").strip()
+
+        report_md = str(analysis["report"] or "").rstrip()
 
         return {
             "log_uuid": alert_id,
             "status": "completed",
             "processed_at": datetime.now(timezone.utc).isoformat(),
             "report_format": "markdown",
-            "incident_report": analysis["report"],
+            "incident_report": report_md,
         }
 
     except Exception as exc:
