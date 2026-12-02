@@ -43,3 +43,9 @@ logs/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Node / frontend dependencies and build outputs
+gui/node_modules/
+node_modules/
+gui/__pycache__/
+gui/dist/
