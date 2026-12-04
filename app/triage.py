@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from app.cache import _as_dict, extract_entities
+from app.ip_tracker import record_and_evaluate_ip
 
 logger = logging.getLogger("cyber-rag-triage")
 
@@ -301,25 +302,33 @@ def evaluate_alert_triage(alert: dict[str, Any]) -> TriageDecision:
         f"ti_enrichment={'available' if ev['ti_available'] else 'not_available_or_unmatched'}"
     )
 
-    behavior = alert.get("behavior") if isinstance(alert.get("behavior"), dict) else {}
-    behav_priority = str(behavior.get("behavioral_priority") or "normal")
-    behav_signals = (
-        behavior.get("signals") if isinstance(behavior.get("signals"), list) else []
+    ip_ctx = record_and_evaluate_ip(
+        src_ip=ev["src_ip"],
+        dst_ip=ev["dst_ip"],
+        rule_id=ev["rule_id"],
+        base_risk_level=risk["level"],
     )
-    behav_summary = str(behavior.get("summary_text") or "").strip()
+    alert["_ip_tracker"] = ip_ctx
 
-    if behavior:
-        evidence_brief += (
-            f"\n[7. Behavioral Correlation] priority={behav_priority} | "
-            f"signals={behav_signals or ['none']} | "
-            f"pair_hits={behavior.get('pair_hits', 'n/a')} | "
-            f"distinct_targets={behavior.get('distinct_targets', 'n/a')} | "
-            f"user_events={behavior.get('user_events', 'n/a')} | "
-            f"service_events={behavior.get('service_events', 'n/a')} | "
-            f"seen_mitres={behavior.get('seen_mitres') or []}"
-        )
-        if behav_summary:
-            evidence_brief += f"\nBehavioral Timeline:\n{behav_summary}"
+    repeat_step = int(ip_ctx.get("repeat_step") or 0)
+    base_sev_disp = str(ip_ctx.get("base_severity") or risk["level"] or "low").capitalize()
+    eff_sev_disp = str(
+        ip_ctx.get("effective_severity") or ip_ctx.get("base_severity") or risk["level"] or "low"
+    ).capitalize()
+    escalation_status = (
+        f"escalated (repeat_step=+{repeat_step})"
+        if repeat_step > 0 and eff_sev_disp.lower() != base_sev_disp.lower()
+        else "none / no repeat escalation (repeat_step=0)"
+    )
+
+    evidence_brief += (
+        f"\n[7. Source IP Appearance Count]\n"
+        f"- Source IP: {ip_ctx['src_ip']}\n"
+        f"- Appearances in 14-Day Window (any attack/action): {ip_ctx['total_src_hits']} "
+        f"(same target pair: {ip_ctx['pair_hits']}, distinct targets: {ip_ctx['distinct_targets']})\n"
+        f"- Enrichment / Base Risk Level: {base_sev_disp} ({risk['score'] if risk['score'] is not None else 'n/a'})\n"
+        f"- Effective Severity: {eff_sev_disp} | Escalation: {escalation_status}"
+    )
 
     return TriageDecision(
         verdict="pending_llm",

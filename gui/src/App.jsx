@@ -1,7 +1,5 @@
 import { useMemo, useState } from "react";
 
-const SEGMENTS = 24;
-
 /* ───────────── helpers ───────────── */
 
 function levelClass(level) {
@@ -132,7 +130,6 @@ function renderMarkdown(src) {
       continue;
     }
 
-    // fenced code
     if (isFence(line)) {
       const buf = [];
       i++;
@@ -149,7 +146,6 @@ function renderMarkdown(src) {
       continue;
     }
 
-    // heading
     if (isHeading(line)) {
       const h = line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
       const level = h[1].length;
@@ -163,14 +159,12 @@ function renderMarkdown(src) {
       continue;
     }
 
-    // horizontal rule
     if (isHr(line)) {
       out.push(<hr key={`b${n++}`} className="md-hr" />);
       i++;
       continue;
     }
 
-    // table
     if (isTableStart(i)) {
       const head = splitRow(lines[i]);
       i += 2;
@@ -205,7 +199,6 @@ function renderMarkdown(src) {
       continue;
     }
 
-    // blockquote
     if (isQuote(line)) {
       const buf = [];
       while (i < lines.length && isQuote(lines[i])) {
@@ -220,7 +213,6 @@ function renderMarkdown(src) {
       continue;
     }
 
-    // list
     if (isListItem(line)) {
       const items = [];
       while (i < lines.length) {
@@ -245,7 +237,6 @@ function renderMarkdown(src) {
       }
       const r = buildList(items, 0, `l${n++}`);
       out.push(r.node);
-      // handle any leftover shallower items
       let next = r.next;
       while (next < items.length) {
         const r2 = buildList(items, next, `l${n++}`);
@@ -255,7 +246,6 @@ function renderMarkdown(src) {
       continue;
     }
 
-    // paragraph
     const buf = [line];
     i++;
     while (
@@ -302,15 +292,6 @@ export default function App() {
     }
   }, [rawJson]);
 
-  const fieldChips = useMemo(() => {
-    const d = parsedAlert.data;
-    if (!d || typeof d !== "object" || Array.isArray(d)) return [];
-    return Object.entries(d)
-      .filter(([, v]) => ["string", "number", "boolean"].includes(typeof v))
-      .slice(0, 6)
-      .map(([k, v]) => `${k}: ${String(v).slice(0, 30)}`);
-  }, [parsedAlert]);
-
   const reportText = useMemo(() => {
     if (!result) return "";
     return result.report || JSON.stringify(result, null, 2);
@@ -329,7 +310,7 @@ export default function App() {
     try {
       parsed = JSON.parse(rawJson);
     } catch {
-      setError("Invalid JSON input. Paste a valid alert JSON object.");
+      setError("Invalid JSON");
       return;
     }
 
@@ -351,7 +332,7 @@ export default function App() {
       }
       setResult(data);
     } catch (err) {
-      setError(err.message || "Failed to run triage.");
+      setError(err.message || "Request failed");
     } finally {
       setLoading(false);
     }
@@ -379,7 +360,6 @@ export default function App() {
   const verdict = triage.verdict || "—";
   const lvl = levelClass(riskLevel);
   const pct = result ? toPercent(triage.risk_score) : 0;
-  const filled = Math.round((pct / 100) * SEGMENTS);
 
   const alertId =
     parsedAlert.data && typeof parsedAlert.data === "object"
@@ -388,65 +368,26 @@ export default function App() {
 
   return (
     <div className="app">
-      {/* ───────── Top bar ───────── */}
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-mark">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <form className="sheet" onSubmit={handleRun}>
+        {/* ───── Header ───── */}
+        <header className="head">
+          <div className="brand">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z" />
               <path d="M9 12l2 2 4-4" />
             </svg>
-          </div>
-          <div>
-            <div className="brand-title">cyber-rag</div>
-            <div className="brand-sub">Triage Runner</div>
-          </div>
-        </div>
-
-        <div className="topbar-right">
-          <span className="status-chip">
-            <i className="status-dot" /> Ephemeral memory · No disk save
-          </span>
-          <span className="status-chip mono">POST /api/analyze</span>
-        </div>
-      </header>
-
-      {/* ───────── Workspace ───────── */}
-      <div className="workspace">
-        {/* ── Left: input ── */}
-        <form className="panel panel-input" onSubmit={handleRun}>
-          <div className="panel-head">
-            <div>
-              <div className="panel-title">Alert input</div>
-              <div className="panel-sub">Paste the alert, tune retrieval, run the pipeline</div>
-            </div>
-            <span
-              className={`badge ${
-                parsedAlert.state === "valid"
-                  ? "badge-low"
-                  : parsedAlert.state === "invalid"
-                  ? "badge-high"
-                  : "badge-none"
-              }`}
-            >
-              {parsedAlert.state === "valid" && "✦ "}
-              {parsedAlert.state === "valid"
-                ? "Valid JSON"
-                : parsedAlert.state === "invalid"
-                ? "Invalid JSON"
-                : "Waiting"}
-            </span>
+            <h1>Mr. R Triage</h1>
           </div>
 
           <div className="controls">
-            <div className="control">
-              <div className="label">Top-K</div>
-              <div className="chips">
+            <div className="ctrl-group">
+              <span className="ctrl-label">Top-K</span>
+              <div className="toggle">
                 {[1, 3, 5].map((k) => (
                   <button
                     type="button"
                     key={k}
-                    className={`chip ${topK === k ? "chip-active" : ""}`}
+                    className={`toggle-opt ${topK === k ? "toggle-active" : ""}`}
                     onClick={() => setTopK(k)}
                   >
                     {k}
@@ -455,8 +396,8 @@ export default function App() {
               </div>
             </div>
 
-            <div className="control">
-              <div className="label">Cache</div>
+            <div className="ctrl-group">
+              <span className="ctrl-label">Cache</span>
               <div className="toggle">
                 <button
                   type="button"
@@ -470,108 +411,92 @@ export default function App() {
                   className={`toggle-opt ${useCache ? "toggle-active" : ""}`}
                   onClick={() => setUseCache(true)}
                 >
-                  Use cache
+                  Cache
                 </button>
               </div>
             </div>
           </div>
+        </header>
 
-          <div className="editor">
-            <div className="label-row">
-              <div className="label">Alert JSON payload</div>
-              <span className="muted-sm">{rawJson.length.toLocaleString()} chars</span>
+        {/* ───── Info row ───── */}
+        <section className="info">
+          <div className="cell">
+            <span className="cell-label">Alert</span>
+            <span className="cell-value">
+              {alertId !== undefined ? alertId : "—"}
+              {parsedAlert.state !== "empty" && (
+                <span className={`json-flag flag-${parsedAlert.state}`}>
+                  {parsedAlert.state === "valid" ? "✓ JSON" : "✕ JSON"}
+                </span>
+              )}
+            </span>
+          </div>
+
+          <div className="cell">
+            <span className="cell-label">AHP Risk Score</span>
+            <span className="cell-value">
+              {riskScore}
+              <span className={`minibar lvl-${lvl}`}>
+                <i style={{ width: `${pct}%` }} />
+              </span>
+            </span>
+          </div>
+
+          <div className="cell">
+            <span className="cell-label">Risk Level</span>
+            <span className={`cell-value tone-${lvl}`} style={{ textTransform: "capitalize" }}>
+              {riskLevel}
+            </span>
+          </div>
+
+          <div className="cell cell-verdict">
+            <span className="cell-label">Verdict</span>
+            <span className="cell-value" title={verdict}>
+              {verdict}
+            </span>
+          </div>
+        </section>
+
+        {/* ───── Input | Output ───── */}
+        <section className="cols">
+          <div className="col">
+            <div className="col-head">
+              <span className="col-title">Alert JSON</span>
+              <span className="muted-sm">{rawJson.length.toLocaleString()}</span>
             </div>
+
             <textarea
               className="json-input"
-              placeholder='Paste raw alert JSON here (e.g. { "alert_id": 252, ... })'
+              placeholder="{ }"
               value={rawJson}
               onChange={(e) => setRawJson(e.target.value)}
               spellCheck={false}
             />
-            {fieldChips.length > 0 && (
-              <div className="chip-row">
-                {fieldChips.map((c) => (
-                  <span key={c} className="mini-chip">
-                    {c}
-                  </span>
-                ))}
-              </div>
-            )}
+
             {error && <div className="error-banner">{error}</div>}
+
+            <div className="col-foot">
+              <button type="button" className="btn-secondary" onClick={handleClear}>
+                Clear
+              </button>
+              <button type="submit" className="btn-primary" disabled={loading}>
+                {loading ? (
+                  <>
+                    <span className="spinner" /> Running
+                  </>
+                ) : (
+                  "Run Triage"
+                )}
+              </button>
+            </div>
           </div>
 
-          <div className="panel-foot">
-            <button type="button" className="btn-secondary" onClick={handleClear}>
-              Clear
-            </button>
-            <button type="submit" className="btn-primary" disabled={loading}>
-              {loading ? (
-                <>
-                  <span className="spinner" /> Running…
-                </>
-              ) : (
-                "Run Triage"
-              )}
-            </button>
-          </div>
-        </form>
-
-        {/* ── Right: results ── */}
-        <div className="results">
-          {/* Compact summary */}
-          <section className="panel panel-summary">
-            <div className="sum-top">
-              <div className="head-left">
-                <div className="avatar">
-                  {alertId !== undefined ? "#" + String(alertId).slice(-2) : "AL"}
-                </div>
-                <div>
-                  <div className="panel-title">
-                    {alertId !== undefined ? `Alert #${alertId}` : "No alert loaded"}
-                  </div>
-                  <div className="panel-sub">
-                    Top-K {topK} · cache {useCache ? "on" : "bypass"}
-                  </div>
-                </div>
-              </div>
-              <span className={`badge badge-${lvl}`}>
-                <span className="badge-dot" />
-                Risk: {riskLevel}
-              </span>
-            </div>
-
-            <div className="sum-main">
-              <div className="sum-score">
-                <div className="eyebrow">AHP risk score</div>
-                <div className="big-number">{riskScore}</div>
-              </div>
-
-              <div className="sum-side">
-                <div className="sum-line">
-                  <span className={`verdict verdict-${lvl}`}>{verdict}</span>
-                  <span className="muted-sm">
-                    {result ? `${Math.round(pct)}% of max` : "—"}
-                  </span>
-                </div>
-                <div className={`segbar lvl-${lvl}`}>
-                  {Array.from({ length: SEGMENTS }).map((_, i) => (
-                    <span key={i} className={i < filled ? "seg on" : "seg"} style={{ "--i": i }} />
-                  ))}
-                </div>
-              </div>
-            </div>
-          </section>
-
-          {/* Output */}
-          <section className="panel panel-output">
-            <div className="panel-head">
-              <div>
-                <div className="panel-title">Pipeline output</div>
-                <div className="panel-sub">Generated in memory · cleared on refresh</div>
-              </div>
+          <div className="col">
+            <div className="col-head">
+              <span className="col-title">Output</span>
               {result && (
                 <div className="out-actions">
-                  <div className="toggle toggle-sm">
+                  <div className="toggle">
                     <button
                       type="button"
                       className={`toggle-opt ${view === "formatted" ? "toggle-active" : ""}`}
@@ -613,23 +538,11 @@ export default function App() {
                 <pre className="report-pre">{reportText}</pre>
               )}
 
-              {!loading && !result && (
-                <div className="empty">
-                  <div className="empty-icon">
-                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M4 5h16M4 12h10M4 19h16" />
-                    </svg>
-                  </div>
-                  <div className="empty-title">No output yet</div>
-                  <div className="empty-sub">
-                    Paste an alert on the left and press <b>Run Triage</b>. The report will appear here.
-                  </div>
-                </div>
-              )}
+              {!loading && !result && <div className="empty">—</div>}
             </div>
-          </section>
-        </div>
-      </div>
+          </div>
+        </section>
+      </form>
     </div>
   );
 }

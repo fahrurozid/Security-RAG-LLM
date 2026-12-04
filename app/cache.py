@@ -352,9 +352,10 @@ def behavioral_fingerprint(
     if entities["ti_status"] == "enriched":
         return None
 
-    behavior = alert.get("behavior") if isinstance(alert.get("behavior"), dict) else {}
-    behav_priority = str(behavior.get("behavioral_priority") or "normal").strip().lower()
-    if behav_priority in {"elevated", "high", "critical"} or behavior.get("signals"):
+    ip_ctx = (
+        alert.get("_ip_tracker") if isinstance(alert.get("_ip_tracker"), dict) else {}
+    )
+    if int(ip_ctx.get("repeat_step") or 0) > 0:
         return None
 
     log_template = _normalize_log_template(entities)
@@ -365,7 +366,7 @@ def behavioral_fingerprint(
         return None
 
     signature = {
-        "v": "v1-cache-3",
+        "v": "v1-cache-4",
         "model": model,
         "triage_key": triage_key,
         "rule_id": entities["rule_id"],
@@ -478,6 +479,19 @@ def hydrate_report(templated_report: str, alert: dict) -> str:
     if entities["host_agent"]:
         header_overrides["- Host / Agent:"] = (
             f"- Host / Agent: {entities['host_agent']}"
+        )
+
+    score_match = re.search(
+        r"Skor:\s*([0-9]+(?:\.[0-9]+)?)",
+        str(alert.get("alert_description") or ""),
+        flags=re.IGNORECASE,
+    )
+    if score_match:
+        header_overrides["- Risk Score:"] = f"- Risk Score: {score_match.group(1)}"
+
+    if entities["risk_band"] and entities["risk_band"] != "unknown":
+        header_overrides["- Severity:"] = (
+            f"- Severity: {entities['risk_band'].capitalize()}"
         )
 
     updated_lines = []
