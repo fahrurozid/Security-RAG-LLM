@@ -49,3 +49,16 @@ gui/node_modules/
 node_modules/
 gui/__pycache__/
 gui/dist/
+code-editor/frontend/node_modules/
+code-editor/dist/
+
+# Local applications - do not publish
+/gui/
+/code-editor/
+/code_editor/
+
+# Local backups
+/backups/
+
+# Third-party playbook content
+/data/playbooks/

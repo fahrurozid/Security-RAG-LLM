@@ -115,6 +115,25 @@ def _unescape_text(val: str) -> str:
     return val.replace("\\\\", "\\").replace('\\"', '"').strip()
 
 
+def _parse_enrichment_ip(event_section: str, label_prefix: str) -> str:
+    if not event_section:
+        return ""
+    m = re.search(
+        rf"-\s*{re.escape(label_prefix)}[^\n:]*:\s*([^\n]+)",
+        event_section,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return ""
+    val = m.group(1).strip()
+    if val.lower() in {"", "tidak tersedia", "tidak tersedia di event", "n/a", "none"}:
+        return ""
+    try:
+        return str(ipaddress.ip_address(val))
+    except ValueError:
+        return ""
+
+
 def _classify_ip_scope(ip_str: str) -> str:
     if not ip_str:
         return "not_present"
@@ -187,9 +206,15 @@ def extract_universal_evidence(alert: dict[str, Any]) -> dict[str, Any]:
     )
     hasil = hasil_match.group(1).strip() if hasil_match else "n/a"
 
-    # 2. Host, Endpoint & Network Scope
-    src_ip = str(entities.get("src_ip") or "").strip()
-    dst_ip = str(entities.get("dst_ip") or agent.get("ip") or "").strip()
+    # 2. Host, Endpoint & Network Scope (enrichment first, then existing entity/agent fields)
+    src_ip = (
+        _parse_enrichment_ip(event_section, "IP sumber")
+        or str(entities.get("src_ip") or "").strip()
+    )
+    dst_ip = (
+        _parse_enrichment_ip(event_section, "IP tujuan")
+        or str(entities.get("dst_ip") or agent.get("ip") or "").strip()
+    )
     host_name = str(
         agent.get("name")
         or _as_dict(
@@ -311,9 +336,14 @@ def evaluate_alert_triage(alert: dict[str, Any]) -> TriageDecision:
     alert["_ip_tracker"] = ip_ctx
 
     repeat_step = int(ip_ctx.get("repeat_step") or 0)
-    base_sev_disp = str(ip_ctx.get("base_severity") or risk["level"] or "low").capitalize()
+    base_sev_disp = str(
+        ip_ctx.get("base_severity") or risk["level"] or "low"
+    ).capitalize()
     eff_sev_disp = str(
-        ip_ctx.get("effective_severity") or ip_ctx.get("base_severity") or risk["level"] or "low"
+        ip_ctx.get("effective_severity")
+        or ip_ctx.get("base_severity")
+        or risk["level"]
+        or "low"
     ).capitalize()
     escalation_status = (
         f"escalated (repeat_step=+{repeat_step})"

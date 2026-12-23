@@ -5,6 +5,36 @@ import urllib.request
 
 from app.prompts.loader import load_rag_system_prompt
 
+DEFAULT_NUM_CTX = 20000
+DEFAULT_NUM_PREDICT = 20000
+
+_PLAYBOOK_FIELDS = (
+    "Name",
+    "MITRE Tactic",
+    "Log Sources to Investigate",
+    "Key Indicators",
+    "Decision for Escalation",
+    "Containment and Further Analysis",
+)
+
+_PIPELINE_FIELD_REPLACEMENTS = (
+    (re.compile(r"\b_?ip_tracker_?\b", flags=re.IGNORECASE), "pelacakan IP berulang"),
+    (
+        re.compile(r"\brepeat_step\s*=\s*\d+\b", flags=re.IGNORECASE),
+        "eskalasi pengulangan aktif",
+    ),
+    (re.compile(r"\brepeat_step\b", flags=re.IGNORECASE), "tingkat pengulangan"),
+    (
+        re.compile(r"\btotal_src_hits\b", flags=re.IGNORECASE),
+        "total kemunculan IP sumber",
+    ),
+    (re.compile(r"\bpair_hits\b", flags=re.IGNORECASE), "kemunculan pasangan IP"),
+    (re.compile(r"\bdistinct_targets\b", flags=re.IGNORECASE), "jumlah target berbeda"),
+    (re.compile(r"\beffective_severity\b", flags=re.IGNORECASE), "severity efektif"),
+    (re.compile(r"\bbase_severity\b", flags=re.IGNORECASE), "severity awal"),
+    (re.compile(r"\bfiredtimes\b", flags=re.IGNORECASE), "jumlah pemicuan rule"),
+)
+
 
 def _ollama_chat(
     base_url: str,
@@ -12,12 +42,14 @@ def _ollama_chat(
     messages: list[dict],
     *,
     temperature: float = 0.0,
-    num_ctx: int = 11114,
-    num_predict: int = 11500,
+    num_ctx: int = DEFAULT_NUM_CTX,
+    num_predict: int = DEFAULT_NUM_PREDICT,
     think: str = "low",
     unload_after: bool = False,
 ) -> tuple[str, dict]:
     """Send one report-generation request to Ollama."""
+    effective_ctx = max(int(num_ctx), DEFAULT_NUM_CTX)
+    effective_predict = max(int(num_predict), DEFAULT_NUM_PREDICT)
 
     payload = {
         "model": model,
@@ -27,8 +59,8 @@ def _ollama_chat(
         "options": {
             "temperature": temperature,
             "seed": 42,
-            "num_ctx": num_ctx,
-            "num_predict": num_predict,
+            "num_ctx": effective_ctx,
+            "num_predict": effective_predict,
         },
         "keep_alive": 0 if unload_after else "30m",
     }
@@ -80,15 +112,143 @@ def _ollama_chat(
     return content, result
 
 
+def _extract_playbook_fields_from_text(content: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    if not content:
+        return fields
+
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if len(cells) >= 2:
+                col, val = cells[0], "|".join(cells[1:]).strip()
+                if (
+                    col
+                    and col.lower() not in {"column name", "---"}
+                    and not set(col) <= {"-", ":"}
+                ):
+                    fields[col] = re.sub(
+                        r"<br\s*/?>", "\n", val, flags=re.IGNORECASE
+                    ).strip()
+
+    if fields:
+        return fields
+
+    for sec in _PLAYBOOK_FIELDS:
+        m = re.search(
+            rf"(?:^|\n)(?:#+\s*)?{re.escape(sec)}\s*[:\n]\s*(.+?)(?=\n(?:#+\s*)?(?:{'|'.join(re.escape(s) for s in _PLAYBOOK_FIELDS)})|\Z)",
+            content,
+            flags=re.S | re.I,
+        )
+        if m:
+            fields[sec] = re.sub(
+                r"<br\s*/?>", "\n", m.group(1), flags=re.IGNORECASE
+            ).strip()
+
+    return fields
+
+
+def _extract_playbook_summary(item: dict, max_chars: int = 2400) -> dict[str, str]:
+    raw_desc = (item.get("description") or "").strip()
+    parsed = _extract_playbook_fields_from_text(raw_desc)
+
+    name = (item.get("name") or parsed.get("Name") or "").strip()
+    tactic = (
+        item.get("mitre_tactic")
+        or item.get("category")
+        or parsed.get("MITRE Tactic")
+        or ""
+    ).strip()
+    log_sources = (
+        item.get("log_sources_to_investigate")
+        or parsed.get("Log Sources to Investigate")
+        or ""
+    ).strip()
+    key_indicators = (
+        item.get("key_indicators") or parsed.get("Key Indicators") or ""
+    ).strip()
+    escalation = (
+        item.get("decision_for_escalation")
+        or parsed.get("Decision for Escalation")
+        or ""
+    ).strip()
+    containment = (
+        item.get("containment_and_further_analysis")
+        or parsed.get("Containment and Further Analysis")
+        or ""
+    ).strip()
+
+    sections: list[str] = []
+    if name:
+        sections.append(f"Name: {name}")
+    if tactic:
+        sections.append(f"MITRE Tactic: {tactic}")
+    if log_sources:
+        sections.append(f"Log Sources to Investigate: {log_sources}")
+    if key_indicators:
+        sections.append(f"Key Indicators: {key_indicators}")
+    if escalation:
+        sections.append(f"Decision for Escalation: {escalation}")
+    if containment:
+        sections.append(f"Containment and Further Analysis: {containment}")
+
+    summary = "\n\n".join(sections) if sections else " ".join(raw_desc.split())
+    if len(summary) > max_chars:
+        summary = summary[:max_chars].rstrip() + "\n..."
+
+    return {
+        "name": name,
+        "mitre_tactic": tactic,
+        "log_sources_to_investigate": log_sources,
+        "key_indicators": key_indicators,
+        "decision_for_escalation": escalation,
+        "containment_and_further_analysis": containment,
+        "description": summary,
+    }
+
+
 def _compact_candidates(candidates: list[dict], desc_limit: int = 400) -> list[dict]:
     """Keep retrieved knowledge concise before sending it to the LLM."""
 
     compact = []
 
     for item in candidates:
-        desc = (item.get("description") or "").strip()
+        raw_desc = (item.get("description") or "").strip()
         fw = str(item.get("framework") or "").lower()
-        limit = 1200 if fw in {"triage_evidence", "triage_playbook", "triage_decision", "triage_precedent"} else desc_limit
+
+        if fw == "playbook":
+            pb = _extract_playbook_summary(item, max_chars=2400)
+            compact.append(
+                {
+                    "framework": "playbook",
+                    "external_id": item.get("external_id"),
+                    "name": pb["name"] or item.get("name"),
+                    "data_type": item.get("data_type", "attack-playbook"),
+                    "category": pb["mitre_tactic"] or item.get("category"),
+                    "mitre_ids": item.get("mitre_ids"),
+                    "log_sources_to_investigate": pb["log_sources_to_investigate"],
+                    "key_indicators": pb["key_indicators"],
+                    "decision_for_escalation": pb["decision_for_escalation"],
+                    "containment_and_further_analysis": pb[
+                        "containment_and_further_analysis"
+                    ],
+                }
+            )
+            continue
+
+        limit = (
+            1200
+            if fw
+            in {
+                "triage_evidence",
+                "triage_playbook",
+                "triage_decision",
+                "triage_precedent",
+            }
+            else desc_limit
+        )
+        desc = raw_desc
         if len(desc) > limit:
             desc = desc[:limit].rstrip() + "..."
 
@@ -100,7 +260,7 @@ def _compact_candidates(candidates: list[dict], desc_limit: int = 400) -> list[d
             "description": desc,
         }
 
-        if item.get("framework") == "d3fend":
+        if fw == "d3fend":
             entry["attack_ids"] = item.get("attack_ids", [])
 
         compact.append(entry)
@@ -126,18 +286,24 @@ def _as_dict(value):
 
 
 def _clean_alert_context(alert: dict) -> dict:
-    """Remove duplicate Windows boilerplate and rule candidates to save prompt tokens."""
+    """Remove duplicate Windows boilerplate, raw event JSON, and rule candidates to save prompt tokens."""
 
     context = dict(alert)
     original = _as_dict(context.get("original"))
 
     if original:
+        event = _as_dict(original.get("event"))
+        if event:
+            event.pop("original", None)
+            if event:
+                original["event"] = event
+            else:
+                original.pop("event", None)
+
         rule = _as_dict(original.get("rule"))
         rule.pop("candidates", None)
         original["rule"] = rule
 
-        # Windows EventChannel already has structured data.win.eventdata;
-        # drop the duplicate human-readable 'message' and redundant JSON 'full_log'.
         data = _as_dict(original.get("data"))
         win = _as_dict(data.get("win"))
         if win:
@@ -154,6 +320,36 @@ def _clean_alert_context(alert: dict) -> dict:
         context["original"] = original
 
     return context
+
+
+def _build_fakta_from_alert(alert: dict) -> dict:
+    """Build deterministic factual overrides from _ip_tracker when present."""
+    fakta: dict[str, str] = {}
+    tracker = _as_dict(alert.get("_ip_tracker"))
+    if not tracker:
+        original = _as_dict(alert.get("original"))
+        tracker = _as_dict(original.get("_ip_tracker"))
+
+    base_sev = str(tracker.get("base_severity") or "").strip().lower()
+    eff_sev = str(tracker.get("effective_severity") or "").strip().lower()
+    distinct_targets = tracker.get("distinct_targets")
+
+    rank = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+
+    if eff_sev:
+        eff_label = eff_sev.capitalize()
+        if base_sev in rank and eff_sev in rank and rank[eff_sev] > rank[base_sev]:
+            if isinstance(distinct_targets, int) and distinct_targets > 1:
+                reason = f"aktivitas berulang dari IP sumber tercatat pada {distinct_targets} target berbeda"
+            else:
+                reason = "aktivitas berulang dari IP sumber tercatat pada pelacakan IP"
+            fakta["Severity"] = (
+                f"{eff_label} - (dinaikan dari sebelumnya, karena {reason})"
+            )
+        else:
+            fakta["Severity"] = eff_label
+
+    return fakta
 
 
 def _get_path(data: dict, path: str):
@@ -214,17 +410,17 @@ def _list_text(value, limit: int = 3) -> list[str]:
 
     for item in value:
         if isinstance(item, str):
-            text = item.strip()
+            text_val = item.strip()
         elif isinstance(item, dict):
-            text = (
+            text_val = (
                 item.get("description") or item.get("name") or item.get("summary") or ""
             )
-            text = str(text).strip()
+            text_val = str(text_val).strip()
         else:
             continue
 
-        if text:
-            result.append(text)
+        if text_val:
+            result.append(text_val)
 
         if len(result) >= limit:
             break
@@ -503,8 +699,242 @@ def _parse_behavior_response(content: str) -> tuple[str, dict]:
     return report.strip(), behavior_analysis
 
 
-def _normalize_mitre_framework_line(report: str, candidates: list[dict]) -> str:
+def _sanitize_report_text(report: str) -> str:
+    """Clean residual internal pipeline field names, playbook slugs, and stray bullets."""
+    if not report:
+        return report
+
+    text_out = report
+
+    for pattern, replacement in _PIPELINE_FIELD_REPLACEMENTS:
+        text_out = pattern.sub(replacement, text_out)
+
+    text_out = re.sub(
+        r"\bplaybook\s+[A-Za-z0-9_]+\b",
+        "panduan pemeriksaan internal",
+        text_out,
+        flags=re.IGNORECASE,
+    )
+    text_out = re.sub(
+        r"\bplaybook\b",
+        "panduan pemeriksaan",
+        text_out,
+        flags=re.IGNORECASE,
+    )
+    text_out = re.sub(
+        r"(Berdasarkan kerangka kerja MITRE ATT&CK,\s*)motif ini berkaitan dengan teknik\s+(T\d{4}(?:\.\d{3})?\s*[–-]\s*[^.\n]+?)\s+tidak relevan\b[^.\n]*\.?",
+        r"\1belum ada teknik yang terdukung bukti log pada alert ini; kandidat \2 dari retrieval belum relevan dengan bukti yang tercatat.",
+        text_out,
+        flags=re.IGNORECASE,
+    )
+    text_out = re.sub(
+        r"\bTeknik\s+ini\s+relevan\s+karena\s+(?:adanya\s+)?",
+        "Adanya ",
+        text_out,
+        flags=re.IGNORECASE,
+    )
+    text_out = re.sub(
+        r"\bAlternatifnya\s*,?\s*",
+        "Kemungkinan lain yang juga perlu diperiksa, ",
+        text_out,
+        flags=re.IGNORECASE,
+    )
+    text_out = re.sub(
+        r"\s*\(?\bjumlah\s+pemicuan\s+rule\s*=?\s*\d+\b\)?",
+        "",
+        text_out,
+        flags=re.IGNORECASE,
+    )
+    text_out = re.sub(
+        r"^(\s*-\s*(?:Ticket ID|Waktu Pelaporan / Ticket Created|Durasi Analisis):\s*)\((?:belum\s+dibuat|belum\s+ditentukan|tidak\s+ada)\)\s*$",
+        r"\1Informasi tidak tersedia",
+        text_out,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    text_out = re.sub(
+        r"^(\s*-\s*Status Mitigasi:\s*)Tidak ada tindakan mitigasi yang tercatat\.?\s*$",
+        r"\1Informasi tidak tersedia",
+        text_out,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    text_out = re.sub(
+        r"\b(?:tracker\s+IP|IP\s+tracker)\b",
+        "pelacakan IP berulang",
+        text_out,
+        flags=re.IGNORECASE,
+    )
+    text_out = re.sub(
+        r"\b(\d+)\s+hit\s+pasangan\b",
+        r"\1 kali kemunculan pasangan IP sumber dan target",
+        text_out,
+        flags=re.IGNORECASE,
+    )
+    text_out = re.sub(
+        r"\b(\d+)\s+hit\s+total\b",
+        r"\1 kali kemunculan total IP sumber",
+        text_out,
+        flags=re.IGNORECASE,
+    )
+    text_out = re.sub(
+        r"(\bSeverity\s*:\s*)(High|Critical|Medium|Low)\s*\((?:effective[^)\n]*|(?:severity\s+)?efektif[^)\n]*)\)",
+        lambda m: (
+            f"{m.group(1)}{m.group(2).capitalize()} - (dinaikan dari sebelumnya, "
+            "karena aktivitas berulang dari IP sumber tercatat pada beberapa target)"
+            if m.group(2).lower() in {"high", "critical"}
+            else f"{m.group(1)}{m.group(2).capitalize()}"
+        ),
+        text_out,
+        flags=re.IGNORECASE,
+    )
+
+    # Normalize section headings first so downstream section regexes match reliably.
+    text_out = re.sub(
+        r"^(?!##\s+)(?:\*\*)?(Klasifikasi Triage|Informasi Insiden|Analisis Insiden|Analisis Dampak|Rekomendasi)(?:\*\*)?\s*$",
+        r"## \1",
+        text_out,
+        flags=re.MULTILINE,
+    )
+
+    def _clean_impact_section(match: re.Match) -> str:
+        header, body = match.group(1), match.group(2)
+
+        # 1. Remove stray '*' / '**' lines
+        cleaned_body = re.sub(
+            r"^[ \t]*[*]{1,2}[ \t]*\r?$",
+            "",
+            body,
+            flags=re.MULTILINE,
+        )
+
+        # 2. Remove empty bullet lines ('-', '*', '+') that have no text after them
+        cleaned_body = re.sub(
+            r"^[ \t]*[-*+][ \t]*\r?$",
+            "",
+            cleaned_body,
+            flags=re.MULTILINE,
+        )
+
+        # 3. Convert inline 'Subheading: content' (not already a bullet) into subheading + single bullet
+        cleaned_body = re.sub(
+            r"^(?!\s*[-*]\s+)[ \t]*(?:\*\*)?(Dampak Aktual|Potensi Dampak(?:\s*\([^)]*\))?|Urgensi Penanganan)(?:\*\*)?\s*:\s*(.+)$",
+            lambda m: (
+                f"**{m.group(1).strip()}:**\n"
+                f"- {re.sub(r'^\*\*|\*\*$', '', m.group(2).strip()).strip()}"
+            ),
+            cleaned_body,
+            flags=re.MULTILINE,
+        )
+
+        # 4. Collapse 3+ newlines and clean accidental blank line between subheading and its bullet
+        cleaned_body = re.sub(
+            r"(\*\*[^*\n]+:\*\*)\s*\n\s*\n(\s*-\s+)",
+            r"\1\n\2",
+            cleaned_body,
+        )
+        cleaned_body = re.sub(r"\n{3,}", "\n\n", cleaned_body).strip()
+        return f"{header}{cleaned_body}\n"
+
+    text_out = re.sub(
+        r"(##\s+Analisis Dampak\s*\n)(.*?)(?=\n##\s+|\Z)",
+        _clean_impact_section,
+        text_out,
+        flags=re.DOTALL,
+    )
+
+    def _clean_incident_section(match: re.Match) -> str:
+        header, body = match.group(1), match.group(2)
+        lines = body.splitlines()
+        cleaned_lines: list[str] = []
+        in_main_indicators = False
+        saw_indicator_bullet = False
+
+        for line in lines:
+            stripped = line.strip()
+            if stripped.lower().startswith(
+                "indikator teknis utama yang teridentifikasi"
+            ):
+                in_main_indicators = True
+                saw_indicator_bullet = False
+                cleaned_lines.append(line)
+                continue
+
+            if in_main_indicators:
+                if re.match(r"^[-*]\s+", stripped):
+                    saw_indicator_bullet = True
+                    cleaned_lines.append(line)
+                    continue
+                if stripped == "" and saw_indicator_bullet:
+                    in_main_indicators = False
+                    cleaned_lines.append(line)
+                    continue
+                if stripped == "" and not saw_indicator_bullet:
+                    cleaned_lines.append(line)
+                    continue
+
+            if not in_main_indicators and re.match(r"^[-*]\s+", stripped):
+                item_text = re.sub(r"^[-*]\s+", "", stripped).strip()
+                item_text = re.sub(r"^\*\*([^*]+)\*\*:\s*", r"\1: ", item_text)
+                if item_text and item_text[-1] not in ".!?":
+                    item_text += "."
+                cleaned_lines.append(item_text)
+            else:
+                cleaned_lines.append(line)
+
+        return f"{header}" + "\n".join(cleaned_lines)
+
+    text_out = re.sub(
+        r"(##\s+Analisis Insiden\s*\n)(.*?)(?=\n##\s+|\Z)",
+        _clean_incident_section,
+        text_out,
+        flags=re.DOTALL,
+    )
+
+    return text_out
+
+def _strip_mitre_paragraph_when_none(
+    report: str,
+    *,
+    suppress_attack: bool = False,
+) -> str:
+    """Remove the 'Berdasarkan kerangka kerja MITRE ATT&CK...' narrative when no MITRE applies."""
+    if not report:
+        return report
+
+    has_no_mitre = suppress_attack or bool(
+        re.search(
+            r"^\s*-\s*MITRE Framework:\s*Tidak ada MITRE ATT&CK",
+            report,
+            flags=re.IGNORECASE | re.MULTILINE,
+        )
+    )
+    if not has_no_mitre:
+        return report
+
+    text_out = re.sub(
+        r"(?:^|\n)[ \t]*Berdasarkan\s+(?:kerangka\s+kerja\s+)?MITRE(?:\s+ATT&CK)?,[^\n]*(?:\n|$)",
+        "\n",
+        report,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\n{3,}", "\n\n", text_out).strip()
+
+
+def _normalize_mitre_framework_line(
+    report: str,
+    candidates: list[dict],
+    *,
+    suppress_attack: bool = False,
+) -> str:
     """Keep only ATT&CK IDs present in candidates and format them as 'ID – Name'."""
+    if suppress_attack:
+        updated = re.sub(
+            r"^(\s*-\s*MITRE Framework:\s*).+$",
+            r"\1Tidak ada MITRE ATT&CK yang dinilai relevan berdasarkan bukti alert.",
+            report,
+            flags=re.MULTILINE,
+        )
+        return _strip_mitre_paragraph_when_none(updated, suppress_attack=True)
+
     id_to_name = {
         str(c.get("external_id")).strip().upper(): str(c.get("name")).strip()
         for c in candidates
@@ -518,7 +948,9 @@ def _normalize_mitre_framework_line(report: str, candidates: list[dict]) -> str:
         if "tidak ada mitre" in body.lower():
             return match.group(0)
 
-        found_ids = re.findall(r"\b(?:T\d{4}(?:\.\d{3})?|AN\d+)\b", body, flags=re.IGNORECASE)
+        found_ids = re.findall(
+            r"\b(?:T\d{4}(?:\.\d{3})?|AN\d+)\b", body, flags=re.IGNORECASE
+        )
         if not found_ids:
             return match.group(0)
 
@@ -535,12 +967,59 @@ def _normalize_mitre_framework_line(report: str, candidates: list[dict]) -> str:
             return f"{prefix}Tidak ada MITRE ATT&CK yang dinilai relevan berdasarkan bukti alert."
         return f"{prefix}{', '.join(formatted)}"
 
-    return re.sub(
+    updated = re.sub(
         r"^(\s*-\s*MITRE Framework:\s*)(.+)$",
         _rewrite_line,
         report,
         flags=re.MULTILINE,
     )
+    return _strip_mitre_paragraph_when_none(updated, suppress_attack=False)
+
+
+def _is_vulnerability_only_alert(alert: dict) -> bool:
+    """Return True when the alert is a vulnerability-detector finding without exploit logs."""
+    original = _as_dict(alert.get("original")) or alert
+    rule = _as_dict(original.get("rule"))
+    data = _as_dict(original.get("data"))
+
+    location = str(original.get("location") or alert.get("location") or "").lower()
+    groups = [
+        str(g).lower() for g in (rule.get("groups") or []) if isinstance(g, str)
+    ]
+    is_vuln_detector = (
+        "vulnerability-detector" in location or "vulnerability-detector" in groups
+    )
+    if not is_vuln_detector:
+        return False
+
+    has_exploit_evidence = any(
+        data.get(k)
+        for k in (
+            "srcip",
+            "source_ip",
+            "command",
+            "command_line",
+            "process",
+            "url",
+            "uri",
+        )
+    )
+    return not has_exploit_evidence
+
+
+def _filter_candidates_for_alert(alert: dict, candidates: list[dict]) -> list[dict]:
+    """Suppress ungrounded ATT&CK sub-techniques on vulnerability-only alerts."""
+    if not _is_vulnerability_only_alert(alert):
+        return candidates
+
+    filtered = []
+    for item in candidates:
+        fw = str(item.get("framework") or "").lower()
+        ext_id = str(item.get("external_id") or "").strip().upper()
+        if fw == "attack" and "." in ext_id:
+            continue
+        filtered.append(item)
+    return filtered
 
 
 def generate_report(
@@ -550,7 +1029,7 @@ def generate_report(
     candidates,
     *,
     unload_after=False,
-    num_predict=11500,
+    num_predict=DEFAULT_NUM_PREDICT,
     cached_behavior=None,
     return_behavior=False,
 ):
@@ -570,92 +1049,55 @@ def generate_report(
         else:
             print(f"  [{idx}] {fw} {ext_id}: {name}{score_str}")
 
+    suppress_attack = _is_vulnerability_only_alert(alert)
+    filtered_candidates = _filter_candidates_for_alert(alert, candidates)
+
+    fakta = _build_fakta_from_alert(alert)
     context = {
         "raw_alert": _clean_alert_context(alert),
-        "retrieved_candidates": _compact_candidates(candidates),
+        "retrieved_candidates": _compact_candidates(filtered_candidates),
     }
+    if fakta:
+        context["fakta"] = fakta
 
-    if not return_behavior:
-        messages = [
-            {
-                "role": "system",
-                "content": load_rag_system_prompt(),
-            },
-            {
-                "role": "user",
-                "content": (
-                    "Analisis raw alert dan retrieved knowledge berikut, lalu buat laporan insiden "
-                    "dalam Bahasa Indonesia sesuai format wajib pada system prompt (dimulai dari "
-                    "## Klasifikasi Triage sebelum ## Informasi Insiden).\n\n"
-                    "INPUT DATA:\n" + json.dumps(context, ensure_ascii=False)
-                ),
-            },
-        ]
-
-        content, response = _ollama_chat(
-            base_url=base_url,
-            model=model,
-            messages=messages,
-            temperature=0.0,
-            num_ctx=11114,
-            num_predict=num_predict,
-            think="low",
-            unload_after=unload_after,
-        )
-
-        metadata = {
-            "model": model,
-            "prompt_eval_count": response.get("prompt_eval_count"),
-            "eval_count": response.get("eval_count"),
-            "done_reason": response.get("done_reason"),
-            "total_duration_seconds": response.get("total_duration", 0) / 1_000_000_000,
-            "load_duration_seconds": response.get("load_duration", 0) / 1_000_000_000,
-            "prompt_eval_duration_seconds": response.get("prompt_eval_duration", 0)
-            / 1_000_000_000,
-            "eval_duration_seconds": response.get("eval_duration", 0) / 1_000_000_000,
-        }
-
-        content = _normalize_mitre_framework_line(content, candidates)
-        return content, metadata
-
-    if cached_behavior is not None:
-        context["cached_behavior_analysis"] = cached_behavior
+    system_prompt = load_rag_system_prompt()
+    user_payload = json.dumps(context, ensure_ascii=False, indent=2)
 
     messages = [
-        {
-            "role": "system",
-            "content": load_rag_system_prompt(),
-        },
-        {
-            "role": "user",
-            "content": "INPUT DATA:\n" + json.dumps(context, ensure_ascii=False),
-        },
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_payload},
     ]
 
-    content, response = _ollama_chat(
+    raw_content, result = _ollama_chat(
         base_url=base_url,
         model=model,
         messages=messages,
-        temperature=0.0,
-        num_ctx=11114,
         num_predict=num_predict,
-        think="low",
         unload_after=unload_after,
     )
 
-    report, behavior_analysis = _parse_behavior_response(content)
+    if return_behavior:
+        report_text, behavior_analysis = _parse_behavior_response(raw_content)
+        report_text = _sanitize_report_text(report_text)
+        report_text = _normalize_mitre_framework_line(
+            report_text,
+            filtered_candidates,
+            suppress_attack=suppress_attack,
+        )
+        report_text = _strip_mitre_paragraph_when_none(
+            report_text,
+            suppress_attack=suppress_attack,
+        )
+        return report_text, behavior_analysis, result
 
-    metadata = {
-        "model": model,
-        "prompt_eval_count": response.get("prompt_eval_count"),
-        "eval_count": response.get("eval_count"),
-        "done_reason": response.get("done_reason"),
-        "total_duration_seconds": response.get("total_duration", 0) / 1_000_000_000,
-        "load_duration_seconds": response.get("load_duration", 0) / 1_000_000_000,
-        "prompt_eval_duration_seconds": response.get("prompt_eval_duration", 0)
-        / 1_000_000_000,
-        "eval_duration_seconds": response.get("eval_duration", 0) / 1_000_000_000,
-    }
-
-    report = _normalize_mitre_framework_line(report, candidates)
-    return report, metadata, behavior_analysis
+    report_text = _sanitize_report_text(raw_content)
+    report_text = _normalize_mitre_framework_line(
+        report_text,
+        filtered_candidates,
+        suppress_attack=suppress_attack,
+    )
+    report_text = _strip_mitre_paragraph_when_none(
+        report_text,
+        suppress_attack=suppress_attack,
+    )
+    return report_text, result

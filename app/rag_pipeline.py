@@ -1,10 +1,15 @@
 import argparse
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+from sqlalchemy import create_engine, text
 
 from app.cache import (
     behavioral_fingerprint,
@@ -14,23 +19,301 @@ from app.cache import (
     templatize_report,
 )
 from app.config import ROOT, DEFAULT_BASE_URL, LLM_MODEL, AVAILABLE_MODELS
+from app.feedback import search_triage_precedents
 from app.graph_retriever import retrieve_d3fend_mappings
+from app.report_generator import generate_report
 from app.retriever import (
     build_retrieval_query,
     get_triage_playbook,
     search_attack_knowledge,
 )
-from app.report_generator import generate_report
 from app.timing import measure
-from app.feedback import search_triage_precedents
 from app.triage import TriageDecision, evaluate_alert_triage
+
+load_dotenv()
 
 logger = logging.getLogger("cyber-rag-pipeline")
 
-
 _ISO_TS_RX = re.compile(
-    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})"
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
 )
+
+_PLAYBOOK_ENRICH_FIELDS = (
+    "Name",
+    "Log Sources to Investigate",
+    "Key Indicators",
+    "Decision for Escalation",
+    "Containment and Further Analysis",
+)
+
+_PLAYBOOK_ENGINE = None
+
+
+def _get_playbook_engine():
+    global _PLAYBOOK_ENGINE
+    if _PLAYBOOK_ENGINE is not None:
+        return _PLAYBOOK_ENGINE
+    db_url = os.environ.get("DATABASE_URL")
+    if not db_url:
+        return None
+    _PLAYBOOK_ENGINE = create_engine(db_url)
+    return _PLAYBOOK_ENGINE
+
+
+def _normalize_mitre_token(token: str) -> str:
+    t = token.strip().upper()
+    m7 = re.fullmatch(r"T(\d{4})(\d{3})", t)
+    if m7:
+        return f"T{m7.group(1)}.{m7.group(2)}"
+    m_dot = re.fullmatch(r"T(\d{4})\.(\d{3})", t)
+    if m_dot:
+        return f"T{m_dot.group(1)}.{m_dot.group(2)}"
+    m4 = re.fullmatch(r"T(\d{4})", t)
+    if m4:
+        return f"T{m4.group(1)}"
+    return t
+
+
+def _extract_alert_mitre_ids(alert: dict) -> list[str]:
+    found: set[str] = set()
+    raw_blob = json.dumps(alert, ensure_ascii=False, default=str)
+    for m in re.findall(r"\bT\d{4}(?:\.\d{3}|\d{3})?\b", raw_blob, flags=re.IGNORECASE):
+        found.add(_normalize_mitre_token(m))
+    return sorted(found)
+
+
+def _strip_frontmatter_and_boilerplate(text_content: str) -> str:
+    cleaned = (text_content or "").lstrip("\ufeff").strip()
+    frontmatter_rx = re.compile(r"^---\s*\n.*?\n---\s*(?:\n+|$)", flags=re.DOTALL)
+    while True:
+        updated = frontmatter_rx.sub("", cleaned, count=1).lstrip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+
+    boilerplate_rx = re.compile(
+        r"\n+##\s+(?:Attack Narrative|Indicator Patterns|Investigation Checklist|Containment Actions|Historical Context)\b",
+        flags=re.IGNORECASE,
+    )
+    match = boilerplate_rx.search(cleaned)
+    if match:
+        cleaned = cleaned[: match.start()].strip()
+
+    return cleaned
+
+
+def _parse_playbook_table(content: str) -> dict[str, str]:
+    """Extract structured column values from a playbook markdown table."""
+    fields: dict[str, str] = {}
+    cleaned = _strip_frontmatter_and_boilerplate(content)
+    if not cleaned:
+        return fields
+
+    heading_m = re.search(r"^(#\s+.+)$", cleaned, flags=re.MULTILINE)
+    if heading_m:
+        fields["Heading"] = heading_m.group(1).strip()
+
+    for line in cleaned.splitlines():
+        stripped = line.strip()
+        if not (stripped.startswith("|") and stripped.endswith("|")):
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        col, val = cells[0], "|".join(cells[1:]).strip()
+        if not col or col.lower() in {"column name", "---"} or set(col) <= {"-", ":"}:
+            continue
+        fields[col] = re.sub(r"<br\s*/?>", "\n", val, flags=re.IGNORECASE).strip()
+
+    return fields
+
+
+def _format_playbook_context(
+    parsed: dict[str, str],
+    fallback_title: str,
+    fallback_tactic: str,
+    fallback_raw: str,
+) -> str:
+    tactic = parsed.get("MITRE Tactic") or fallback_tactic or ""
+    parts: list[str] = []
+    if tactic:
+        parts.append(f"MITRE Tactic: {tactic}")
+    for key in _PLAYBOOK_ENRICH_FIELDS:
+        val = parsed.get(key) or (fallback_title if key == "Name" else "")
+        if val:
+            parts.append(f"{key}: {val}")
+    return "\n\n".join(parts) if parts else _strip_frontmatter_and_boilerplate(fallback_raw)
+
+
+def _embed_query_nomic(query_text: str) -> list[float]:
+    ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+    model = os.environ.get("OLLAMA_EMBED_MODEL", "nomic-embed-text:latest")
+    payload = json.dumps({"model": model, "prompt": query_text}).encode("utf-8")
+    req = Request(
+        f"{ollama_url.rstrip('/')}/api/embeddings",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    emb = data.get("embedding")
+    if not isinstance(emb, list) or not emb:
+        raise RuntimeError(f"Empty embedding from {model}")
+    return emb
+
+
+def _split_mitre_tiers(mitre_ids: list[str] | None) -> tuple[set[str], set[str]]:
+    exact_ids: set[str] = set()
+    parent_ids: set[str] = set()
+    for raw in mitre_ids or []:
+        if not raw or not str(raw).strip():
+            continue
+        norm = _normalize_mitre_token(str(raw))
+        exact_ids.add(norm)
+        parent = norm.split(".", 1)[0]
+        parent_ids.add(parent)
+    return exact_ids, parent_ids
+
+
+def _build_playbook_item(row, sim_score: float, match_tier: int, final_score: float) -> dict:
+    raw_content = row["content"] or ""
+    parsed = _parse_playbook_table(raw_content)
+    pb_name = parsed.get("Name") or row["title"]
+    pb_tactic = parsed.get("MITRE Tactic") or row["category"] or "General SOC Playbook"
+    enriched_desc = _format_playbook_context(
+        parsed=parsed,
+        fallback_title=pb_name,
+        fallback_tactic=pb_tactic,
+        fallback_raw=raw_content,
+    )
+    return {
+        "id": row["slug"],
+        "framework": "playbook",
+        "external_id": row["slug"],
+        "name": pb_name,
+        "data_type": "attack-playbook",
+        "category": pb_tactic,
+        "priority": row["priority"],
+        "mitre_ids": row["mitre_ids"],
+        "mitre_tactic": pb_tactic,
+        "log_sources_to_investigate": parsed.get("Log Sources to Investigate", ""),
+        "key_indicators": parsed.get("Key Indicators", ""),
+        "decision_for_escalation": parsed.get("Decision for Escalation", ""),
+        "containment_and_further_analysis": parsed.get("Containment and Further Analysis", ""),
+        "description": enriched_desc,
+        "score": round(final_score, 4),
+        "_match_tier": match_tier,
+        "_sim_score": round(sim_score, 4),
+    }
+
+
+def retrieve_playbooks(
+    engine,
+    query_text: str,
+    mitre_ids: list[str] | None = None,
+    top_k: int = 2,
+) -> list[dict]:
+    if engine is None or top_k <= 0:
+        return []
+
+    vec = _embed_query_nomic(query_text)
+    vec_literal = "[" + ",".join(f"{x:.8f}" for x in vec) + "]"
+    exact_ids, parent_ids = _split_mitre_tiers(mitre_ids)
+
+    candidates_by_slug: dict[str, dict] = {}
+
+    with engine.connect() as conn:
+        if parent_ids:
+            patterns = [f"%{pid}%" for pid in sorted(parent_ids)]
+            mitre_sql = text("""
+                SELECT
+                    slug,
+                    title,
+                    category,
+                    priority,
+                    mitre_ids,
+                    content,
+                    1 - (embedding <=> CAST(:qvec AS vector)) AS sim_score
+                FROM attack_playbooks
+                WHERE embedding IS NOT NULL
+                  AND mitre_ids IS NOT NULL
+                  AND mitre_ids <> ''
+                  AND mitre_ids ILIKE ANY(:patterns)
+                ORDER BY embedding <=> CAST(:qvec AS vector)
+                LIMIT :mitre_limit
+            """)
+            mitre_rows = (
+                conn.execute(
+                    mitre_sql,
+                    {
+                        "qvec": vec_literal,
+                        "patterns": patterns,
+                        "mitre_limit": max(top_k * 4, 12),
+                    },
+                )
+                .mappings()
+                .all()
+            )
+
+            for r in mitre_rows:
+                pb_ids = {
+                    _normalize_mitre_token(p)
+                    for p in (r["mitre_ids"] or "").split(",")
+                    if p.strip()
+                }
+                pb_parents = {pid.split(".", 1)[0] for pid in pb_ids}
+                sim = float(r["sim_score"] or 0.0)
+
+                if pb_ids & exact_ids:
+                    tier = 2
+                    score = 2.0 + sim
+                elif pb_parents & parent_ids:
+                    tier = 1
+                    score = 1.0 + sim
+                else:
+                    tier = 0
+                    score = sim
+
+                candidates_by_slug[r["slug"]] = _build_playbook_item(r, sim, tier, score)
+
+        vec_sql = text("""
+            SELECT
+                slug,
+                title,
+                category,
+                priority,
+                mitre_ids,
+                content,
+                1 - (embedding <=> CAST(:qvec AS vector)) AS sim_score
+            FROM attack_playbooks
+            WHERE embedding IS NOT NULL
+            ORDER BY embedding <=> CAST(:qvec AS vector)
+            LIMIT :fetch_k
+        """)
+        vec_rows = (
+            conn.execute(vec_sql, {"qvec": vec_literal, "fetch_k": max(top_k * 3, 6)})
+            .mappings()
+            .all()
+        )
+
+        for r in vec_rows:
+            if r["slug"] in candidates_by_slug:
+                continue
+            sim = float(r["sim_score"] or 0.0)
+            candidates_by_slug[r["slug"]] = _build_playbook_item(r, sim, match_tier=0, final_score=sim)
+
+    ranked = sorted(
+        candidates_by_slug.values(),
+        key=lambda x: (x["_match_tier"], x["score"]),
+        reverse=True,
+    )
+
+    results: list[dict] = []
+    for item in ranked[:top_k]:
+        cleaned_item = {k: v for k, v in item.items() if not k.startswith("_")}
+        results.append(cleaned_item)
+    return results
 
 
 def _to_readable_timestamp(ts_str: str, tz_name: str = "Asia/Jakarta") -> str:
@@ -39,27 +322,32 @@ def _to_readable_timestamp(ts_str: str, tz_name: str = "Asia/Jakarta") -> str:
         cleaned = cleaned[:-1] + "+00:00"
     cleaned = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", cleaned)
     dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
     local_dt = dt.astimezone(ZoneInfo(tz_name))
-    return local_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
+    return local_dt.strftime("%Y-%m-%d %H:%M:%S WIB")
 
 
 def _format_report_timestamps(report: str, tz_name: str = "Asia/Jakarta") -> str:
-    # Normalize non-breaking hyphens (\u2011) if the LLM emits them in ISO dates
+    if not report:
+        return report
+
     normalized = report.replace("\u2011", "-")
 
-    def _replace_line(match: re.Match) -> str:
-        prefix, val = match.group(1), match.group(2).strip()
-        m_iso = _ISO_TS_RX.search(val)
-        if not m_iso:
-            return match.group(0)
+    def _replace_match(match: re.Match) -> str:
+        raw_ts = match.group(0)
         try:
-            readable = _to_readable_timestamp(m_iso.group(0), tz_name=tz_name)
-            return f"{prefix}{readable}"
+            return _to_readable_timestamp(raw_ts, tz_name=tz_name)
         except ValueError:
-            return match.group(0)
+            return raw_ts
+
+    def _replace_line(match: re.Match) -> str:
+        prefix, val = match.group(1), match.group(2)
+        converted_val = _ISO_TS_RX.sub(_replace_match, val)
+        return f"{prefix}{converted_val}"
 
     return re.sub(
-        r"(-\s*Tanggal\s*&\s*Waktu:\s*)([^\n]+)",
+        r"(-\s*Tanggal\s*&\s*Waktu(?:\s+Kejadian)?:\s*)([^\n]+)",
         _replace_line,
         normalized,
         flags=re.IGNORECASE,
@@ -89,8 +377,9 @@ def retrieve_evidence(
     alert_input: Path | dict,
     top_k: int = 3,
     triage_decision: TriageDecision | None = None,
+    playbook_k: int = 2,
 ) -> dict:
-    """Retrieve ATT&CK techniques, analytics, mapped D3FEND, and triage playbook."""
+    """Retrieve ATT&CK techniques, analytics, mapped D3FEND, and attack playbooks."""
 
     with measure("Alert loading"):
         if isinstance(alert_input, Path):
@@ -102,12 +391,13 @@ def retrieve_evidence(
 
     with measure("Query construction"):
         query = build_retrieval_query(alert)
+        alert_mitre_ids = _extract_alert_mitre_ids(alert)
 
     with measure("PostgreSQL ATT&CK retrieval"):
         attack = search_attack_knowledge(
             query,
             technique_k=top_k,
-            analytic_k=0,
+            analytic_k=2,
         )
 
         technique_results = attack["techniques"]
@@ -116,6 +406,7 @@ def retrieve_evidence(
     technique_ids = [
         item["external_id"] for item in technique_results if item.get("external_id")
     ]
+    combined_mitre_ids = sorted(set(technique_ids) | set(alert_mitre_ids))
 
     with measure("Neo4j D3FEND retrieval"):
         mapped = retrieve_d3fend_mappings(technique_ids)
@@ -136,7 +427,21 @@ def retrieve_evidence(
         for item in mapped
     ]
 
-    combined_results = technique_results + analytic_results + d3fend_results
+    with measure("PostgreSQL Playbook retrieval"):
+        try:
+            playbook_results = retrieve_playbooks(
+                _get_playbook_engine(),
+                query,
+                mitre_ids=combined_mitre_ids,
+                top_k=playbook_k,
+            )
+        except Exception as exc:
+            logger.warning("Playbook retrieval skipped: %s", exc)
+            playbook_results = []
+
+    combined_results = (
+        technique_results + analytic_results + d3fend_results + playbook_results
+    )
 
     retrieval = {
         "mode": "hybrid",
@@ -144,11 +449,13 @@ def retrieve_evidence(
             "attack_technique_method": "Hybrid vector + lexical + exact-ID retrieval",
             "attack_analytic_method": "Hybrid vector + lexical + exact-ID retrieval",
             "d3fend_method": "Neo4j MAPPED_TO using retrieved ATT&CK technique IDs only",
+            "playbook_method": "pgvector cosine similarity (nomic-embed-text) + MITRE ID boost",
             "triage_method": "Deterministic OpenCTI/Allowlist gate + category triage playbook",
             "framework_limits": {
                 "attack_techniques": top_k,
                 "attack_analytics": 2,
                 "d3fend": "all mapped candidates",
+                "playbook": playbook_k,
                 "triage_playbook": 1,
             },
             "retrieved_count": len(combined_results),

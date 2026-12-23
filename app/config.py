@@ -17,7 +17,7 @@ DEFAULT_BASE_URL = os.getenv(
 LLM_MODEL = os.getenv(
     "OLLAMA_MODEL",
     "gpt-oss:20b",
-    #"qwen2.5:14b",
+    #"Qwen3.6-27B-Q4_K_S:latest",
 )
 
 # Retained temporarily for compatibility with existing CLI code.
